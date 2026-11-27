@@ -12,8 +12,16 @@ mount -t devtmpfs dev /dev 2>/dev/null
 echo "=== MARKER:USERSPACE-UP ==="
 R=/sys/fs/resctrl
 mkdir -p $R
+# On a live system resctrl may already be mounted, possibly by systemd.
+# Stop that unit first, otherwise umount reports "not mounted" for the
+# live mount and the following mount fails with EBUSY.
+if [ -d /run/systemd/system ]; then
+  systemctl stop sys-fs-resctrl.mount 2>/dev/null
+fi
+umount $R 2>/dev/null
 if ! mount -t resctrl resctrl $R -o mba_MBps; then
   echo "MBAP-TEST: mount_failed status=[$(cat $R/info/last_cmd_status 2>/dev/null)]"
+  umount $R 2>/dev/null
   if mount -t resctrl resctrl $R; then
     echo "MBAP-TEST: plain_mount_ok"
     echo "MBAP-TEST: plain_num_closids=$(cat $R/info/L3/num_closids 2>/dev/null)"
@@ -84,6 +92,18 @@ wait_target() {
   echo $cur
 }
 
+# On real hardware the counters only move if something allocates memory.
+# QEMU's model reports bandwidth on its own, so this is optional there.
+WORKLOAD_PID=
+if [ -n "$MBPS_WORKLOAD" ] && [ -x "$MBPS_WORKLOAD" ]; then
+  echo "MBAP-TEST: workload=$MBPS_WORKLOAD"
+  $MBPS_WORKLOAD &
+  WORKLOAD_PID=$!
+  sleep 2
+else
+  echo "MBAP-TEST: workload=none"
+fi
+
 DOWN=7000
 printf "MB:$MBDOM=$DOWN;\n" > $R/schemata 2>/dev/null \
   && echo "MBAP-TEST: write_ok target=$DOWN" || echo "MBAP-TEST: write_fail target=$DOWN"
@@ -102,6 +122,8 @@ echo "MBAP-TEST: converged_up=$GOT_UP target=$UP"
 echo 0 > $R/info/L3_MON/mbm_assign_on_mkdir 2>/dev/null \
   && echo "MBAP-TEST: assign_on_mkdir_disable=ALLOWED" \
   || echo "MBAP-TEST: assign_on_mkdir_disable=REFUSED"
+
+[ -n "$WORKLOAD_PID" ] && kill $WORKLOAD_PID 2>/dev/null
 
 RESULT=FAIL
 if [ "$GOT_DOWN" -ge $((DOWN - 300)) ] && [ "$GOT_DOWN" -le $((DOWN + 300)) ] && \

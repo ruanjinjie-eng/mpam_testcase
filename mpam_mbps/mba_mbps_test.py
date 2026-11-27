@@ -18,6 +18,11 @@ Usage:
   mpam_mbps/mba_mbps_test.py --image Image
   mpam_mbps/mba_mbps_test.py --image Image --init lifecycle --expect skip
   mpam_mbps/mba_mbps_test.py --image Image --max-lim 1 --expect refuse
+
+  # On the machine under test, no QEMU involved:
+  mpam_mbps/mba_mbps_test.py --host
+  mpam_mbps/mba_mbps_test.py --host --init lifecycle
+  mpam_mbps/mba_mbps_test.py --host --workload /path/to/bandwidth-generator
 """
 import argparse
 import json
@@ -156,10 +161,59 @@ def read_hardlim():
     return val
 
 
+HOST_SCRIPT = {
+    "mba": "init_mba_mbps.sh",
+    "lifecycle": "init_lifecycle.sh",
+}
+
+
+def run_host(args):
+    """Run the guest script on this machine and judge it from what it prints.
+
+    There is no qtest to read MBW_MAX.HARDLIM from, so the verdict comes
+    from the script's own RESULT line.  HARDLIM is reported as unknown.
+    """
+    script = os.path.join(TEST_HOME, HOST_SCRIPT[args.init])
+    env = dict(os.environ)
+    if args.workload:
+        env["MBPS_WORKLOAD"] = args.workload
+
+    # The guest script parks in a long sleep once it is done, so a timeout
+    # here is the normal way out.  Keep whatever it printed.
+    try:
+        proc = subprocess.run(["/bin/sh", script], env=env,
+                              capture_output=True, text=True,
+                              timeout=args.timeout)
+        blob = proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or b""
+        err = exc.stderr or b""
+        if isinstance(out, bytes):
+            out = out.decode(errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode(errors="replace")
+        blob = out + err
+
+    match = re.search(r"MBAP-TEST: RESULT=(PASS|FAIL|SKIP)", blob)
+    result = match.group(1).lower() if match else "none"
+    if result == "skip":
+        result = "skip"
+
+    print(blob)
+    print("\nobserved: %s (hardlim=unknown on hardware), expected: %s" %
+          (result, args.expect))
+    return 0 if result == args.expect else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--image", required=True,
-                    help="arm64 Image to boot")
+    ap.add_argument("--image",
+                    help="arm64 Image to boot (QEMU mode)")
+    ap.add_argument("--host", action="store_true",
+                    help="run the guest script on this machine, no QEMU")
+    ap.add_argument("--workload", default=os.environ.get("MBPS_WORKLOAD"),
+                    help="bandwidth generator to run during the test "
+                         "(host mode)")
     ap.add_argument("--initrd", default=DEFAULT_INITRD,
                     help="guest initramfs (default: %s)" % DEFAULT_INITRD)
     ap.add_argument("--init", choices=sorted(INITS), default="mba",
@@ -173,6 +227,12 @@ def main():
                          "2 hard only)")
     ap.add_argument("--timeout", type=int, default=600,
                     help="seconds to wait for guest MARKER:DONE")
+
+    args_pre = ap.parse_args()
+    if args_pre.host:
+        return run_host(args_pre)
+    if not args_pre.image:
+        ap.error("--image is required unless --host is given")
     ap.add_argument("--no-build", action="store_true",
                     help="use an existing initrd instead of rebuilding it")
     args = ap.parse_args()
