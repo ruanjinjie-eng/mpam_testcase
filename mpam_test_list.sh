@@ -52,6 +52,9 @@ commands=(
     "python3 mpam_main.py err"
     "python3 mpam_main.py hotplug"
     "python3 mpam_main.py race"
+    "python3 mpam_main.py debugfs"
+    "python3 mpam_main.py lifetime"
+    "python3 mpam_main.py unmount"
 )
 
 array_length=${#commands[@]}

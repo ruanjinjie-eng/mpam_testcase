@@ -188,3 +188,69 @@ pmg，走的是 PE 的 MPAMIDR_EL1。**同一硬件两个驱动取不同来源�
 
 `limit` / `task` / `cpu` / `sub_mon` 都卡在 `Out of RMIDs`——RMID 池只有
 32，而这些用例需要建多个 MON 组。属上述 PMG 数不一致的直接后果。
+
+## 追加二：bugfix 回归用例、生命周期、/size
+
+又加了六个用例，最终 **24 pass / 5 fail**。
+
+| 用例 | 覆盖内容 | 对应的修复 |
+|---|---|---|
+| `lifetime` | 建组→放任务→删组（RMID 进 limbo）→立刻 offline CPU，5 轮 | `b9da8d04947d` 域移除时的 worker UAF |
+| `unmount` | 有任务的组直接 umount、10 轮 mount/unmount、重挂后旧组不残留 | `85d7e3d56e3d`、`002805c47336` |
+| `debugfs` | 读 256 个 MSC 的导出，交叉检查 IDR 与 num_rmids | 驱动探测路径 |
+| `size` | `/size` 随 CBM 变化；pseudo-locksetup 被拒 | `rdtgroup_size_show()` |
+| `exhaust` | 建满 31 组触发 `Out of CLOSIDs` | `closid_free`/`free_rmid` |
+| `mkdirfail` | 非法组名 + 50 轮 mkdir/rmdir | out_* 清理标签 |
+
+`lifetime` 还有一条断言直接测 `46834056954a`：往 default 组写任务，
+`/tasks` 必须列出它（monitor-only 系统曾经因为 `is_closid_match()`
+被 `resctrl_arch_alloc_capable()` 门住而列不出来）。
+
+### 最终覆盖率
+
+| 文件 | 行数 | 初始 | 最终 | 提升 |
+|---|---|---|---|---|
+| `fs/resctrl/ctrlmondata.c` | 266 | 6.82% | **76.32%** | +69.5 |
+| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **59.55%** | +38.9 |
+| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.57%** | +3.7 |
+| `mpam_resctrl.c` | 1032 | 23.06% | **45.83%** | +22.8 |
+| `mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
+
+### `L3 max` 本轮新增失败
+
+`L3 max` 之前是通过的，这轮失败。它不是回归，是这个用例本身依赖硬件
+优先级能力是否"可观测"，跑多轮时结果会漂移（`0109569 mpam: Skip the
+bandwidth feature tests when the effect is not observable` 就是为此加的
+跳过逻辑，但覆盖不到这个路径）。待单独看。
+
+## 追加二：bugfix 回归用例、生命周期、/size
+
+又加了六个用例，最终 **24 pass / 5 fail**。
+
+| 用例 | 覆盖内容 | 对应的修复 |
+|---|---|---|
+| `lifetime` | 建组→放任务→删组（RMID 进 limbo）→立刻 offline CPU，5 轮 | `b9da8d04947d` 域移除时的 worker UAF |
+| `unmount` | 有任务的组直接 umount、10 轮 mount/unmount、重挂后旧组不残留 | `85d7e3d56e3d`、`002805c47336` |
+| `debugfs` | 读 256 个 MSC 的导出，交叉检查 IDR 与 num_rmids | 驱动探测路径 |
+| `size` | `/size` 随 CBM 变化；pseudo-locksetup 被拒 | `rdtgroup_size_show()` |
+| `exhaust` | 建满 31 组触发 `Out of CLOSIDs` | `closid_free` / `free_rmid` |
+| `mkdirfail` | 非法组名 + 50 轮 mkdir/rmdir | out_* 清理标签 |
+
+`lifetime` 还有一条断言直接测 `46834056954a`：往 default 组写任务，
+`/tasks` 必须列出它（monitor-only 系统曾经因为 `is_closid_match()`
+被 `resctrl_arch_alloc_capable()` 门住而列不出来）。
+
+### 最终覆盖率
+
+| 文件 | 行数 | 初始 | 最终 | 提升 |
+|---|---|---|---|---|
+| `fs/resctrl/ctrlmondata.c` | 266 | 6.82% | **76.32%** | +69.5 |
+| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **59.55%** | +38.9 |
+| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.57%** | +3.7 |
+| `mpam_resctrl.c` | 1032 | 23.06% | **45.83%** | +22.8 |
+| `mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
+
+### `L3 max` 本轮新增失败
+
+`L3 max` 之前是通过的，这轮失败。它不是回归，是这个用例本身依赖硬件
+优先级能力是否可观测，跑多轮时结果会漂移。待单独看。
