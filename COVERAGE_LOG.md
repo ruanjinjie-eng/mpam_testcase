@@ -144,3 +144,47 @@ arch/x86/Kconfig:491:	select RESCTRL_FS_PSEUDO_LOCK
 
 `monitor.c` 46%，主要是 overflow worker 与 limbo 线程——需要计数器真正
 溢出、或 RMID 释放后等待 LLC occupancy 归零，都是时间相关的路径。
+
+## 追加：debugfs、耗尽、mkdir 失败、attr、CDP
+
+又补了五个用例，最终 **22 pass / 4 fail**。
+
+| 用例 | 覆盖内容 |
+|---|---|
+| `debugfs` | 读 256 个 MSC 的 debugfs 导出（145 个属性），交叉检查 MPAMF_IDR 与 num_rmids |
+| `exhaust` | 建满 31 个组触发 `Out of CLOSIDs`，释放后复用，清空后默认组仍可读 |
+| `mkdirfail` | 非法组名 + 50 轮 mkdir/rmdir，压清理标签 |
+| `attr` | 对 7 个 resctrl 文件做 chmod/chown，走 `rdtgroup_kn_setattr()` |
+| `cdp` | `-o cdp` 挂载，给 L3CODE/L3DATA 设不同 CBM，走双 schema 的显示/更新循环 |
+
+### 最终覆盖率
+
+| 文件 | 行数 | 初始 | 最终 | 提升 |
+|---|---|---|---|---|
+| `fs/resctrl/ctrlmondata.c` | 266 | 6.82% | **76.32%** | +69.5 |
+| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **56.65%** | +36.0 |
+| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.57%** | +3.7 |
+| `mpam_resctrl.c` | 1032 | 23.06% | **45.16%** | +22.1 |
+| `mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
+| `psuedo_lock.c` | 135 | 0% | **0%** | arm64 无此功能 |
+
+### debugfs 顺带查出的硬件事实
+
+256 个 MSC 不是同一个配置：
+
+```
+num_mbwu_mon:  192 个 MSC 报 2，16 个报 256，48 个报 0
+num_csu_mon:   192 个报 2，16 个报 0，  48 个报 8
+```
+
+MPAMF_IDR 全部一样（`0x420300ff` / `0x4c0300ff` / `0xcb0300ff`），
+`PMG_MAX = GENMASK(23,16)` 解出来都是 **0，即 1 个 PMG**。
+
+这解释了 OLK-6.6 为什么报 `1 pmg`：它是按 MSC 的 IDR 取的。7.4 报 4
+pmg，走的是 PE 的 MPAMIDR_EL1。**同一硬件两个驱动取不同来源，RMID 池
+差 4 倍**，多组监控场景在 6.6 上因此受限。
+
+### 仍然失败的 4 个
+
+`limit` / `task` / `cpu` / `sub_mon` 都卡在 `Out of RMIDs`——RMID 池只有
+32，而这些用例需要建多个 MON 组。属上述 PMG 数不一致的直接后果。

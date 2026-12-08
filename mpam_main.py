@@ -33,6 +33,7 @@ from mpam_err import run_error_path_test
 from mpam_info import run_info_test
 from mpam_attr import run_attr_test, run_cdp_test
 from mpam_exhaust import run_exhaust_test, run_mkdir_fail_test
+from mpam_debugfs import run_debugfs_test
 from mpam_stress import run_hotplug_test, run_race_test
 
 resctrl_path = "/sys/fs/resctrl"
@@ -191,6 +192,10 @@ def mpam_test_main(argv):
 
     if "mkdirfail" in argv:
         if run_mkdir_fail_test():
+            return -1
+
+    if "debugfs" in argv:
+        if run_debugfs_test():
             return -1
 
     if "hotplug" in argv:
