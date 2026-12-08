@@ -29,6 +29,11 @@ from mpam_task import run_task_test, run_sub_monitor_test
 from mpam_cpu import run_cpu_test
 from mpam_smmu import run_smmu_mon_test, run_smmu_part_test
 from mpam_hdl import run_hdl_test
+from mpam_err import run_error_path_test
+from mpam_info import run_info_test
+from mpam_attr import run_attr_test, run_cdp_test
+from mpam_exhaust import run_exhaust_test, run_mkdir_fail_test
+from mpam_stress import run_hotplug_test, run_race_test
 
 resctrl_path = "/sys/fs/resctrl"
 
@@ -162,6 +167,38 @@ def mpam_test_main(argv):
 
     if "sub_mon" in argv:
         if run_sub_monitor_test():
+            return -1
+
+    if "err" in argv:
+        if run_error_path_test():
+            return -1
+
+    if "info" in argv:
+        if run_info_test():
+            return -1
+
+    if "attr" in argv:
+        if run_attr_test():
+            return -1
+
+    if "cdp" in argv and "attr" not in argv and len(argv) == 2:
+        if run_cdp_test():
+            return -1
+
+    if "exhaust" in argv:
+        if run_exhaust_test():
+            return -1
+
+    if "mkdirfail" in argv:
+        if run_mkdir_fail_test():
+            return -1
+
+    if "hotplug" in argv:
+        if run_hotplug_test():
+            return -1
+
+    if "race" in argv:
+        if run_race_test():
             return -1
 
     if "smmu" in argv:

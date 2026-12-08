@@ -48,6 +48,10 @@ commands=(
     "python3 mpam_main.py task"
     "python3 mpam_main.py cpu"
     "python3 mpam_main.py sub_mon"
+
+    "python3 mpam_main.py err"
+    "python3 mpam_main.py hotplug"
+    "python3 mpam_main.py race"
 )
 
 array_length=${#commands[@]}
