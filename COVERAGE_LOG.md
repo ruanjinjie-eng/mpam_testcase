@@ -1,0 +1,146 @@
+# resctrl/MPAM 覆盖率测试记录（OLK-6.6 / HIP12 920G）
+
+内核 `6.6.0+`（`pr_30599` 分支 + gcov）。机器：HIP12，96 核 × 2 socket，
+SMT 2 线程/核，4 NUMA node。
+
+覆盖率用内核自带 gcov 采集：
+
+```bash
+# 清空计数
+sh -c "echo 1 > /sys/kernel/debug/gcov/reset"
+# 跑测试
+python3 mpam_main.py <case>
+# 取数据（debugfs 显示 0 字节是假象，必须拷出来）
+K=/home/jinjie/linux-main
+G=/sys/kernel/debug/gcov/home/jinjie/linux-main
+mkdir -p /tmp/gv && cp $K/fs/resctrl/*.gcno /tmp/gv/ && cp $G/fs/resctrl/*.gcda /tmp/gv/
+cd $K && gcov -o /tmp/gv -s $K /tmp/gv/rdtgroup.gcda
+```
+
+## 覆盖率变化
+
+| 文件 | 行数 | 初始 | +err/hotplug/race | 提升 |
+|---|---|---|---|---|
+| `fs/resctrl/ctrlmondata.c` | 264 | 6.82% | **76.14%** | +69.3 |
+| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **52.46%** | +31.9 |
+| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.00%** | +3.1 |
+| `drivers/platform/mpam/mpam_resctrl.c` | 1032 | 23.06% | **43.31%** | +20.3 |
+| `drivers/platform/mpam/mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
+| `arch/arm64/include/asm/mpam.h` | 37 | 5.41% | **91.89%** | +86.5 |
+| `fs/resctrl/psuedo_lock.c` | 135 | 0% | **0%** | 见下 |
+
+## 本轮新增的三个用例
+
+### `mpam_main.py err` — 错误路径与边界（14 个断言全过）
+
+覆盖 `parse_line()`、`rdtgroup_parse_resource()`、`parse_ctrlval()` 的
+校验分支：
+
+| 输入 | 内核响应 |
+|---|---|
+| CBM 超过 `cbm_mask` | `Mask out of range` |
+| CBM = 0（低于 `min_cbm_bits`） | `Mask out of range` |
+| `L3:N=zzzz` | `Non-hex character in the mask zzzz` |
+| 资源名 `XX` | `Unknown or unsupported resource name 'XX'` |
+| `L3:99999=1` | `Unknown domain 99999 for resource L3`（**本次修复**）|
+| 缺 `=` | `Missing '=' or non-numeric domain` |
+| `MB:0=ffffffff` | `Non-decimal digit in MB value ffffffff` |
+| mode `not-a-mode` | `Unknown or unsupported mode` |
+| tasks 写 4194303 | `No task 4194303` |
+| 重复 mkdir 同名组 | 拒绝 |
+| 有任务的组 rmdir | **接受**，任务经 `rdt_move_group_tasks()` 移回 default |
+
+`mbm_L3_assignments` 的四条断言只在支持 counter 分配的内核上执行
+（OLK-6.6 没有这个接口，自动跳过）。
+
+### `mpam_main.py hotplug` — CPU 热插拔
+
+- cpu1 上下线 5 轮，每轮之间读遍所有 `mon_data/*/llc_occupancy`
+- 组内有任务时热插拔，然后删组
+- 覆盖 `mpam_resctrl.c` 的 cpuhp 回调、`rdtgroup.c` 的 cpu-mask 重算
+
+全部通过，`tainted=0`，无内核告警。
+
+### `mpam_main.py race` — 并发竞态
+
+9 个线程跑 15 秒：
+- 4 个线程反复 `mkdir`/`rmdir` 组
+- 3 个线程持续读 `mon_data/*/llc_occupancy`
+- 2 个线程读 `info/last_cmd_status`
+
+这是 `fs/resctrl: Fix UAF from worker threads when domains are removed`
+（`pr_30599` 的 HEAD）所修路径的形状。跑完 mount 仍可用、
+`last_cmd_status` 可读、无 splat。
+
+## 修掉的一个内核 bug
+
+`fs/resctrl/ctrlmondata.c` 的 `parse_line()` 里，domain 不存在时直接返回
+`-EINVAL`，没有写 `last_cmd_status`：
+
+```c
+	}
++	rdt_last_cmd_printf("Unknown domain %lu for resource %s\n",
++			    dom_id, r->name);
+	return -EINVAL;
+```
+
+同函数里其它 6 个错误分支都用 `rdt_last_cmd_puts()` 说明了原因，只有这
+一条漏了。用户写错 domain 只能看到写失败，`last_cmd_status` 仍是 `ok`。
+
+验证：修复前 `status=ok`，修复后 `status=Unknown domain 99999 for resource L3`。
+
+同时把 `mpam_err.py` 的断言收紧为"拒绝时 `last_cmd_status` 不能是 ok"，
+这样同类"静默拒绝"以后会被测出来。
+
+## 无法覆盖的部分
+
+### `psuedo_lock.c`（135 行，永远 0%）
+
+`rdtgroup.c` 里所有 pseudo-lock 分支都包在：
+
+```c
+if (IS_ENABLED(CONFIG_RESCTRL_FS_PSEUDO_LOCK)) { ... }
+```
+
+而这个符号只有 x86 会 `select`：
+
+```
+arch/x86/Kconfig:491:	select RESCTRL_FS_PSEUDO_LOCK
+```
+
+`arch/arm64/Kconfig` 没有这一行，所以 arm64 上 pseudo-lock 功能在编译期
+就被摘掉了。写 `mode` 文件得到 `Unknown or unsupported mode`。
+
+这不是测试能补的，是平台能力缺失。
+
+## 仍然失败的 4 个用例
+
+| 用例 | 原因 |
+|---|---|
+| `limit` | `Out of RMIDs`——OLK-6.6 报告 `1 pmg`，RMID 池只有 32 |
+| `task` | 同上，需要建 MON 组 |
+| `cpu` | 同上 |
+| `sub_mon` | 同上 |
+
+**注意**：同一台硬件上 7.4 驱动报 `4 pmg`（128 RMID），OLK-6.6 只报
+`1 pmg`（32 RMID）。如果硬件确实支持 4 个 PMG，那 OLK 的
+`MPAMIDR_PMG_MAX` / `MPAMF_IDR_PMG_MAX` 解析可能有问题，导致 RMID 池
+被砍到 1/4，多组监控场景全部不可用。**待查**。
+
+`L3 cat` 之前 `rc=124` 是超时设置太小（19 次迭代 × 20 秒 = 380 秒），
+不是 bug，超时调到 600 秒后通过。
+
+## 剩余未覆盖的热点（下一步）
+
+`rdtgroup.c` 52.46%，最大的未覆盖块：
+
+| 行范围 | 内容 |
+|---|---|
+| 1196-1258 | `rdt_bit_usage_show()`——`/sys/fs/resctrl/info/L3/bit_usage` |
+| 1673-1682 | pseudo-lock 相关 |
+| 2226-2235 | kernfs 类型分支 |
+| 1456-1463 | `rdtgroup_contention` 的 CBM 交集检查 |
+| 417-423 | `update_closid_rmid()` 的 mask 处理 |
+
+`monitor.c` 46%，主要是 overflow worker 与 limbo 线程——需要计数器真正
+溢出、或 RMID 释放后等待 LLC occupancy 归零，都是时间相关的路径。
