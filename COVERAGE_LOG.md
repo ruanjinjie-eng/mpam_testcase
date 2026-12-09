@@ -376,8 +376,82 @@ Pass: run_mon_groups_test
 - `mpam_save_mbwu_state` / `mpam_restore_mbwu_state`：需要带 MBWU 计数器的
   CPU 热插拔路径
 
-### 新发现（未定性，独立于本次修复）
+### domain hotplug 与 MBWU save/restore（更正此前结论）
 
-新建空组的 `llc_occupancy` 读到 10240→1536 不等的非零值，且随运行时间下降。
-`resctrl_arch_reset_rmid()` 对 `QOS_L3_OCCUP_EVENT_ID` 直接 return，即 CSU
-计数器在 RMID 复用时并未复位。是否构成问题取决于 CSU 的窗口语义，未定性。
+此前写"需要 cache/NUMA domain 热插拔，不是 CPU hotplug"是**错的**。
+`resctrl_offline_domain()` 恰恰在 domain 的**最后一个 CPU 下线**时触发，
+所以把任一 NUMA node 的 CPU 全部下线就够了。
+
+`mpam_domain_hotplug.py` 实测（node 1，96 个 CPU）：
+
+```
+L3 domains before: 24 total, node 1 owns [151, 176, 201, 226, 251, 276]
+L3 domains during: 18 total
+Pass: node 1's L3 domains left schemata when its CPUs went offline
+Pass: group schemata still readable with node 1 offline
+L3 domains after: 24 total
+Pass: node 1's L3 domains returned
+Pass: mon_data readable after node 1 came back (931328 bytes)
+```
+
+kprobe 计数（整节点一轮上下线）：
+
+| 函数 | 调用次数 |
+|---|---|
+| `resctrl_offline_domain` | 77 |
+| `resctrl_online_domain` | 77 |
+| `mpam_save_mbwu_state` | 48 |
+| `mpam_restore_mbwu_state` | 48 |
+
+用例单跑后的 gcov 计数与之一致（save/restore 各 48）。
+`mpam_msc_read_mbwu_l` / `mpam_msc_zero_mbwu_l` 仍为 0，因为本平台用 32 位
+MBWU 计数器，不走 long counter 分支。
+
+### CSU 空组读数非零：定性为"计数器未复位"
+
+结论：**是 CSU 计数器在 PARTID 复用时没有清零，不是 CSU 窗口语义。**
+
+决定性实验（`resctrl_arch_reset_rmid()` 对 `QOS_L3_OCCUP_EVENT_ID` 直接
+`return`，即它在 `__mon_event_count()` 的 `rr->first` 分支里什么都没做）：
+
+1. 建组 `r1`，压满热数据，读到在用小计 3004928 字节。
+2. 删 `r1`，立刻重建 `r2`（CLOSID 必然复用同一个 PARTID）。
+
+```
+t+0s   occ=2163712
+t+5s   occ=1428992
+t+10s  occ=1299968
+t+20s  occ=1059840
+t+40s  occ=1008640
+```
+
+新组**继承**了上一个组的 2.16 MB 读数，然后随时间单调衰减——这正是
+"计数器没清零 + 未使用的 PARTID 不再产生新流量，CSU 按窗口滑出"的形状。
+
+长时间衰减观察（同一个删除组之后，反复新建读取）：
+
+```
+in-use      2086912
+t+10s       1071616
+t+30s        686592
+t+60s        567296
+t+120s       512512
+```
+
+没有归零的趋势，120 秒时仍剩约 0.5 MB，衰减曲线像是对数收敛到一个非零
+残值。这与"窗口滑出"不完全吻合——纯滑出应当在窗口长度后归零。
+
+对照组：
+- 从未承载流量的组：`occ=0`
+- 删组后过一段时间再建：`occ=616448`（仍在衰减，未归零）
+- 同时建 3 个从未用过的组：`623616 / 0 / 0`——第一个拿到的 PARTID 恰好
+  是刚释放的、还没衰减干净的那个
+
+影响：新建控制组（或任何拿到复用 PARTID 的组）在头几十秒内会把前一个组的
+缓存占用算到自己头上。`max_threshold_occupancy=23855104` 是按 cache 大小
+算的，所以这不会误触发 limbo，但会让用户看到"空组占了几 MB"。
+
+这是独立于本次修复的问题，未改代码。若要修，需要在
+`resctrl_arch_reset_rmid()` 里为 `QOS_L3_OCCUP_EVENT_ID` 增加 CSU 复位
+（通常是把 `MSMON_CFG_CSU_CTL` 的使能位清一次再打开），并在 `mpam` 侧
+实现对应的 `mpam_msmon_reset_csu()`。
