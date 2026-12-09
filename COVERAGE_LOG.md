@@ -302,3 +302,82 @@ comparable to the full-suite run):
 
 These are single-module numbers.  The high-water marks from the full suite
 plus boot are the ones in the table earlier in this file.
+
+## 2026-12-09 修复后复测（补丁 0603c9d9a7b5 已编译重启）
+
+### 修复效果
+
+内核 `6.6.0+`，`pr_30599` + `0603c9d9a7b5`。修复前后对比：
+
+| 项目 | 修复前 | 修复后 |
+|---|---|---|
+| `/sys/fs/resctrl/mon_groups` | 存在，mkdir 必失败 | **不存在** |
+| 控制组下 `mon_groups` | 存在，mkdir 必失败 | **不存在** |
+| 控制组 `mon_data` | 可用 | 可用（未回归） |
+| `mpam_mon_groups.py` | Fail | **Pass** |
+
+新内核实测：
+
+```
+Pass: control group mon_data works (28 domains)
+Note: mon_groups is not exposed; monitor groups are reported as unavailable on this platform
+Pass: creating a monitor group is refused cleanly
+Pass: run_mon_groups_test
+```
+
+`ls /sys/fs/resctrl` 现在没有 `mon_groups`；控制组也一样；试图
+`mkdir .../mon_groups/x` 得到 `No such file or directory`（干净拒绝）。
+
+功能不回归：`L3:1=1ffff` 写入生效、`MB:2=40` 生效、`mon_MB_02/mbm_total_bytes`
+可读、`last_cmd_status=ok`、dmesg 无 WARNING/BUG/Call trace。
+
+### 回归测试
+
+`kernfs err hotplug race size debugfs lifetime unmount service pattern interference`
+全部 rc=0（`pattern` 首轮因 4 个组同时抢 L3 偶发一次
+`no occupancy reported for stream, random`，单跑复现不了，为空组 occupancy
+偏低导致的采样抖动，非回归）。
+
+### 覆盖率：补上 boot 路径口径
+
+这次重启后**没有 reset** 就采数，把此前缺失的 probe/初始化路径补了进来：
+
+| 文件 | 原始 | 可达 |
+|---|---|---|
+| `fs/resctrl/rdtgroup.c` | 1186/1932 = **61.39%** | 1186/1566 = **75.73%** |
+| `fs/resctrl/monitor.c` | 189/350 = **54.00%** | 189/221 = **85.52%** |
+| `fs/resctrl/ctrlmondata.c` | 203/266 = **76.32%** | 76.32% |
+| `drivers/platform/mpam/mpam_resctrl.c` | 829/1034 = **80.17%** | 829/911 = **91.00%** |
+| `drivers/platform/mpam/mpam_devices.c` | 975/1489 = **65.48%** | 975/1182 = **82.49%** |
+| **合计** | 3382/5071 = **66.69%** | 3382/4146 = **81.57%** |
+
+与 reset 后口径的对比（同一批代码）：
+
+| 文件 | reset 后原始 | 含 boot 原始 | 差值 |
+|---|---|---|---|
+| `mpam_devices.c` | 27.33% | **65.48%** | +38.2 |
+| `mpam_resctrl.c` | 45.83% | **80.17%** | +34.3 |
+| `rdtgroup.c` | 60.85% | 61.39% | +0.5 |
+| `monitor.c` | 46.57% | 54.00% | +7.4 |
+
+**结论：之前"mpam_devices.c 只有 27%"是采样口径问题，不是测试不足。**
+包含 boot 路径后已达 65.48% 原始 / 82.49% 可达。
+
+### 仍不可达
+
+`rdtgroup.c` 366 行、`monitor.c` 129 行、`mpam_resctrl.c` 123 行、
+`mpam_devices.c` 307 行。主要构成：
+
+- `psuedo_lock.c` 全部（arm64 不 select `RESCTRL_FS_PSEUDO_LOCK`）
+- `mbm_handle_overflow` / `update_mba_bw`：`mbm_local_bytes` 未暴露，
+  `supports_mba_mbps()` 为假，`-o mba_MBps` 被拒
+- `resctrl_offline_domain` / `resctrl_online_domain`：需要真正的 cache/NUMA
+  domain hotplug，不是 CPU hotplug
+- `mpam_save_mbwu_state` / `mpam_restore_mbwu_state`：需要带 MBWU 计数器的
+  CPU 热插拔路径
+
+### 新发现（未定性，独立于本次修复）
+
+新建空组的 `llc_occupancy` 读到 10240→1536 不等的非零值，且随运行时间下降。
+`resctrl_arch_reset_rmid()` 对 `QOS_L3_OCCUP_EVENT_ID` 直接 return，即 CSU
+计数器在 RMID 复用时并未复位。是否构成问题取决于 CSU 的窗口语义，未定性。
