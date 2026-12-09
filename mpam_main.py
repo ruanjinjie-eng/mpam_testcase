@@ -43,6 +43,8 @@ from mpam_interference import run_interference_test
 from mpam_mba_iso import run_mba_test as run_mba_iso_test
 from mpam_mba_curve import run_mba_curve_test
 from mpam_mbw_min import run_mbw_min_test
+from mpam_mon_groups import run_mon_groups_test
+from mpam_kernfs import run_kernfs_test
 from mpam_stress import run_hotplug_test, run_race_test
 
 resctrl_path = "/sys/fs/resctrl"
@@ -241,6 +243,14 @@ def mpam_test_main(argv):
 
     if "mbw_min" in argv:
         if run_mbw_min_test():
+            return -1
+
+    if "mon_groups" in argv:
+        if run_mon_groups_test():
+            return -1
+
+    if "kernfs" in argv:
+        if run_kernfs_test():
             return -1
 
     if "hotplug" in argv:

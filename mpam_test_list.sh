@@ -62,6 +62,8 @@ commands=(
     "python3 mpam_main.py mba_iso"
     "python3 mpam_main.py mba_curve"
     "python3 mpam_main.py mbw_min"
+    "python3 mpam_main.py mon_groups"
+    "python3 mpam_main.py kernfs"
 )
 
 array_length=${#commands[@]}

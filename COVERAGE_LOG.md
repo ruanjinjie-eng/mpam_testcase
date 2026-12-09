@@ -113,19 +113,19 @@ arch/x86/Kconfig:491:	select RESCTRL_FS_PSEUDO_LOCK
 
 这不是测试能补的，是平台能力缺失。
 
-## 仍然失败的 4 个用例
+## 仍然失败的 4 个用例（根因已查清，见下节）
 
 | 用例 | 原因 |
 |---|---|
-| `limit` | `Out of RMIDs`——OLK-6.6 报告 `1 pmg`，RMID 池只有 32 |
+| `limit` | `Out of RMIDs` |
 | `task` | 同上，需要建 MON 组 |
 | `cpu` | 同上 |
 | `sub_mon` | 同上 |
 
-**注意**：同一台硬件上 7.4 驱动报 `4 pmg`（128 RMID），OLK-6.6 只报
-`1 pmg`（32 RMID）。如果硬件确实支持 4 个 PMG，那 OLK 的
-`MPAMIDR_PMG_MAX` / `MPAMF_IDR_PMG_MAX` 解析可能有问题，导致 RMID 池
-被砍到 1/4，多组监控场景全部不可用。**待查**。
+**更正**：此前写"RMID 池只有 32 不够用"是错的。真实原因是 OLK-6.6 的
+HIP12 quirk 把 `mpam_pmg_max` 置 0，使每个 CLOSID 只剩 1 个 RMID，而控制
+组已经把它用掉，同一 CLOSID 下的监控组永远建不出来。详见
+`docs/MPAM-RMID-监控组无法创建-根因.md`。
 
 `L3 cat` 之前 `rc=124` 是超时设置太小（19 次迭代 × 20 秒 = 380 秒），
 不是 bug，超时调到 600 秒后通过。
@@ -238,3 +238,67 @@ Victim memcached-class load and 16 streaming aggressors on the same node:
 
 The cap reduced the aggressor by 57% and the victim recovered to 74% of its
 solo rate.
+
+## Reachable-but-untested coverage: kernfs surface + monitor-group contract
+
+Two modules added to close the "reachable but untested" bucket.
+
+### mpam_kernfs.py
+
+Reads and writes every user-visible file the feature tests skip: `cpus`,
+`cpus_list`, `ctrl_hw_id`, `mon_hw_id`, `sparse_masks`, `bit_usage`, and
+`/proc/<pid>/cpu_resctrl_groups`.  Also exercises rename and the refusal
+path for an out-of-range CPU.
+
+Reached, verified by call counts in the gcov data:
+
+| 函数 | 调用次数 |
+|---|---|
+| `rdtgroup_cpus_show` | 3 |
+| `rdtgroup_closid_show` | 1 |
+| `proc_resctrl_show` | 1 |
+| `rdt_has_sparse_bitmasks_show` | 1 |
+| `rdtgroup_rename` | 1 |
+
+Still 0 after this test: `cpus_mon_write` (needs a monitor group, see
+below), `rdt_thread_throttle_mode_show` (`thread_throttle_mode` is not
+exposed on this platform).
+
+Observed values: `ctrl_hw_id=1 mon_hw_id=1` on a fresh group,
+`info/L3/{cbm_mask,min_cbm_bits,shareable_bits,sparse_masks}` =
+`7ffff / 1 / 7ffff / 1`, `L3_MON/num_rmids=32`,
+`max_threshold_occupancy=23855104`.
+
+### mpam_mon_groups.py
+
+Pins down the contract the RMID bug violates, so it fails on an unfixed
+kernel and passes once monitor groups are either usable or not advertised:
+
+- control group `mon_data` works regardless (28 domains readable)
+- if `mon_groups` exists, `mkdir` inside it must succeed
+- if `mon_groups` does not exist, creating a group there must be refused
+
+On the current kernel:
+
+```
+Pass: control group mon_data works (28 domains)
+Fail: mon_groups is exposed but mkdir fails (Out of RMIDs)
+```
+
+That is the expected failure; it is what the patch in
+`patches/mpam/0001-resctrl-mpam-no-mon-groups-when-single-pmg.patch` fixes.
+
+### Coverage effect
+
+Post-reset, run of `kernfs` + `mon_groups` only (so the numbers are not
+comparable to the full-suite run):
+
+| 文件 | 本轮 |
+|---|---|
+| `fs/resctrl/rdtgroup.c` | 968/1931 = 50.13% |
+| `fs/resctrl/monitor.c` | 158/350 = 45.14% |
+| `drivers/platform/mpam/mpam_resctrl.c` | 332/1032 = 32.17% |
+| `drivers/platform/mpam/mpam_devices.c` | 330/1489 = 22.16% |
+
+These are single-module numbers.  The high-water marks from the full suite
+plus boot are the ones in the table earlier in this file.

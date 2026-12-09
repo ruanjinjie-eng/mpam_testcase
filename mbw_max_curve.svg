@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 540" width="900" height="540" role="img" aria-labelledby="t d">
+<title id="t">MBW_MAX setting vs measured memory bandwidth</title>
+<desc id="d">Line chart. Measured aggregate bandwidth on NUMA node 2 of HIP12 at nineteen MBW_MAX settings from 1% to 100%. The curve is roughly linear from 10% to 90% at about 1.15 GB/s per percent, but flattens to a floor near 13 GB/s below 10%, instead of continuing to zero. A dashed reference line shows what a proportional cap would look like.</desc>
+<style>
+  .viz-root { --surface-1:#fcfcfb; --text-primary:#0b0b0b; --text-secondary:#52514e;
+              --grid:#e4e3df; --axis:#b8b6ae; --series-1:#2a78d6; --ref:#eb6834; }
+  @media (prefers-color-scheme: dark) {
+    .viz-root { --surface-1:#1a1a19; --text-primary:#f0efec; --text-secondary:#c3c2b7;
+                --grid:#33322f; --axis:#5b5a54; --series-1:#3987e5; --ref:#d95926; }
+  }
+  :root[data-theme="dark"] .viz-root { --surface-1:#1a1a19; --text-primary:#f0efec;
+    --text-secondary:#c3c2b7; --grid:#33322f; --axis:#5b5a54; --series-1:#3987e5; --ref:#d95926; }
+  text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .ttl { font-size:17px; font-weight:600; fill:var(--text-primary); }
+  .sub { font-size:12.5px; fill:var(--text-secondary); }
+  .tick { font-size:12px; fill:var(--text-secondary); }
+  .axl { font-size:12.5px; fill:var(--text-secondary); }
+  .lbl { font-size:11.5px; fill:var(--text-secondary); }
+  .gl { stroke:var(--grid); stroke-width:1; }
+  .ax { stroke:var(--axis); stroke-width:1; }
+  .s1 { fill:none; stroke:var(--series-1); stroke-width:2; }
+  .s2 { fill:none; stroke:var(--ref); stroke-width:2; stroke-dasharray:6 5; }
+  .pt { fill:var(--series-1); stroke:var(--surface-1); stroke-width:2; }
+</style>
+<rect class="viz-root" x="0" y="0" width="900" height="540" fill="var(--surface-1)"/>
+<text class="ttl" x="78" y="30">MBW_MAX caps below the workload's reach</text>
+<text class="sub" x="78" y="48">HIP12 node 2, 40 streaming processes. Aggregate DRAM bandwidth vs the MB: percentage written to schemata.</text>
+
+<!-- y grid: 25,50,75,100,125 GB/s -->
+<g>
+  <line class="gl" x1="78" y1="378.7" x2="860" y2="378.7"/>
+  <line class="gl" x1="78" y1="301.4" x2="860" y2="301.4"/>
+  <line class="gl" x1="78" y1="224.1" x2="860" y2="224.1"/>
+  <line class="gl" x1="78" y1="146.8" x2="860" y2="146.8"/>
+  <line class="gl" x1="78" y1="69.5" x2="860" y2="69.5"/>
+</g>
+<g class="tick" text-anchor="end">
+  <text x="68" y="460">0</text>
+  <text x="68" y="382.7">25</text>
+  <text x="68" y="305.4">50</text>
+  <text x="68" y="228.1">75</text>
+  <text x="68" y="150.8">100</text>
+  <text x="68" y="73.5">125</text>
+</g>
+<text class="axl" transform="rotate(-90 26 260)" x="26" y="260" text-anchor="middle">Aggregate bandwidth (GB/s)</text>
+
+<!-- x axis -->
+<line class="ax" x1="78" y1="456" x2="860" y2="456"/>
+<g class="tick" text-anchor="middle">
+  <text x="78" y="477">0</text>
+  <text x="234.4" y="477">20</text>
+  <text x="390.8" y="477">40</text>
+  <text x="547.2" y="477">60</text>
+  <text x="703.6" y="477">80</text>
+  <text x="860" y="477">100</text>
+</g>
+<text class="axl" x="469" y="503" text-anchor="middle">MB: setting (% of the MPAMF_MBW_IDR advertised maximum)</text>
+
+<!-- proportional reference -->
+<polyline class="s2" points="78.0,456.0 860.0,81.2"/>
+<!-- measured -->
+<polyline class="s1" points="85.8,416.7 93.6,413.0 101.5,410.2 117.1,400.3 132.7,391.7 156.2,384.9 195.3,366.9 234.4,348.4 273.5,329.5 312.6,314.4 351.7,295.8 390.8,276.3 429.9,268.9 469.0,237.1 547.2,214.2 625.4,177.1 703.6,136.6 781.8,100.1 860.0,81.2"/>
+<g class="pt">
+  <circle cx="85.8" cy="416.7" r="4"/><circle cx="93.6" cy="413.0" r="4"/>
+  <circle cx="101.5" cy="410.2" r="4"/><circle cx="117.1" cy="400.3" r="4"/>
+  <circle cx="132.7" cy="391.7" r="4"/><circle cx="156.2" cy="384.9" r="4"/>
+  <circle cx="195.3" cy="366.9" r="4"/><circle cx="234.4" cy="348.4" r="4"/>
+  <circle cx="273.5" cy="329.5" r="4"/><circle cx="312.6" cy="314.4" r="4"/>
+  <circle cx="351.7" cy="295.8" r="4"/><circle cx="390.8" cy="276.3" r="4"/>
+  <circle cx="429.9" cy="268.9" r="4"/><circle cx="469.0" cy="237.1" r="4"/>
+  <circle cx="547.2" cy="214.2" r="4"/><circle cx="625.4" cy="177.1" r="4"/>
+  <circle cx="703.6" cy="136.6" r="4"/><circle cx="781.8" cy="100.1" r="4"/>
+  <circle cx="860.0" cy="81.2" r="4"/>
+</g>
+
+<!-- end label -->
+<text class="lbl" x="852" y="60" text-anchor="end">unthrottled 121 GB/s</text>
+
+<!-- floor callout -->
+<line x1="78" y1="416.7" x2="215" y2="416.7" stroke="var(--series-1)" stroke-width="1" stroke-dasharray="3 3" opacity="0.65"/>
+<text class="lbl" x="220" y="413">floor ≈ 13 GB/s (1% → 12.7)</text>
+<text class="lbl" x="220" y="429">the cap never reaches zero</text>
+
+<!-- linear region callout -->
+<text class="lbl" x="556" y="258">≈1.15 GB/s per 1%</text>
+
+<!-- legend -->
+<g>
+  <line x1="606" y1="344" x2="634" y2="344" stroke="var(--series-1)" stroke-width="2"/>
+  <text class="lbl" x="642" y="348">measured</text>
+  <line x1="606" y1="364" x2="634" y2="364" stroke="var(--ref)" stroke-width="2" stroke-dasharray="6 5"/>
+  <text class="lbl" x="642" y="368">if the cap were proportional</text>
+</g>
+</svg>
