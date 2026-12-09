@@ -145,112 +145,96 @@ arch/x86/Kconfig:491:	select RESCTRL_FS_PSEUDO_LOCK
 `monitor.c` 46%，主要是 overflow worker 与 limbo 线程——需要计数器真正
 溢出、或 RMID 释放后等待 LLC occupancy 归零，都是时间相关的路径。
 
-## 追加：debugfs、耗尽、mkdir 失败、attr、CDP
+## MBA bandwidth control: measured curves (2026-12-09)
 
-又补了五个用例，最终 **22 pass / 4 fail**。
+Three new modules, all measured against the workload's own throughput. The
+`mbm_total_bytes` register is *not* an absolute rate on this platform: a
+calibration with a known 287 MB/s stream reported 1672 counter-units/s, and
+the ratio drifted from 37x at low load to 9.5x at high load. Every earlier
+module that printed "MB/s" straight out of that counter was wrong; the
+numbers below come from the load generators.
 
-| 用例 | 覆盖内容 |
-|---|---|
-| `debugfs` | 读 256 个 MSC 的 debugfs 导出（145 个属性），交叉检查 MPAMF_IDR 与 num_rmids |
-| `exhaust` | 建满 31 个组触发 `Out of CLOSIDs`，释放后复用，清空后默认组仍可读 |
-| `mkdirfail` | 非法组名 + 50 轮 mkdir/rmdir，压清理标签 |
-| `attr` | 对 7 个 resctrl 文件做 chmod/chown，走 `rdtgroup_kn_setattr()` |
-| `cdp` | `-o cdp` 挂载，给 L3CODE/L3DATA 设不同 CBM，走双 schema 的显示/更新循环 |
+### mpam_mba_curve.py - MBW_MAX -> GB/s
 
-### 最终覆盖率
-
-| 文件 | 行数 | 初始 | 最终 | 提升 |
-|---|---|---|---|---|
-| `fs/resctrl/ctrlmondata.c` | 266 | 6.82% | **76.32%** | +69.5 |
-| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **56.65%** | +36.0 |
-| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.57%** | +3.7 |
-| `mpam_resctrl.c` | 1032 | 23.06% | **45.16%** | +22.1 |
-| `mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
-| `psuedo_lock.c` | 135 | 0% | **0%** | arm64 无此功能 |
-
-### debugfs 顺带查出的硬件事实
-
-256 个 MSC 不是同一个配置：
+40 streaming processes on node 2, `MBHDL:1`, sweep MB: from 100% to 1%:
 
 ```
-num_mbwu_mon:  192 个 MSC 报 2，16 个报 256，48 个报 0
-num_csu_mon:   192 个报 2，16 个报 0，  48 个报 8
+MBW_MAX   GB/s     MBW_MAX   GB/s
+100%      121.2    25%        40.9
+ 90%      115.1    20%        34.8
+ 80%      103.3    15%        28.8
+ 70%       90.2    10%        23.0
+ 60%       78.2     7%        20.8
+ 50%       70.8     5%        18.0
+ 45%       60.5     3%        14.8
+ 40%       58.1     2%        13.9
+ 35%       51.8     1%        12.7
+ 30%       45.8
 ```
 
-MPAMF_IDR 全部一样（`0x420300ff` / `0x4c0300ff` / `0xcb0300ff`），
-`PMG_MAX = GENMASK(23,16)` 解出来都是 **0，即 1 个 PMG**。
+Findings:
+- Roughly linear from 10% to 90%: about 1.15 GB/s per 1%.
+- Above ~90% the curve flattens. The workload tops out near 121 GB/s while
+  the hardware advertises ~159 GB/s, so settings in between are no-ops.
+- Below 10% there is a floor: 1% still allows ~13 GB/s, so the knob never
+  reaches zero. The floor scales with process count (4 procs -> 6.9 GB/s,
+  40 procs -> 12.7 GB/s at the same 1% setting), which points at a
+  per-request or per-core granularity in the throttling rather than a
+  fixed system-wide floor.
 
-这解释了 OLK-6.6 为什么报 `1 pmg`：它是按 MSC 的 IDR 取的。7.4 报 4
-pmg，走的是 PE 的 MPAMIDR_EL1。**同一硬件两个驱动取不同来源，RMID 池
-差 4 倍**，多组监控场景在 6.6 上因此受限。
+Chart: `docs/mbw_max_curve.svg`.
 
-### 仍然失败的 4 个
+### mpam_mbw_min.py - MBW_MIN (`MBMIN:`)
 
-`limit` / `task` / `cpu` / `sub_mon` 都卡在 `Out of RMIDs`——RMID 池只有
-32，而这些用例需要建多个 MON 组。属上述 PMG 数不一致的直接后果。
+MBW_MIN is a floor, so it only means anything under oversubscription. Test:
+two equal groups, 24 processes each, same node, both MB:100, one gets the
+minimum and the other does not.
 
-## 追加二：bugfix 回归用例、生命周期、/size
+```
+MBMIN=  0%  A 54.5 GB/s (50.7%)  B 53.1 GB/s
+MBMIN= 30%  A 54.8 GB/s (51.9%)  B 50.8 GB/s
+MBMIN= 60%  A 54.1 GB/s (51.4%)  B 51.1 GB/s
+```
 
-又加了六个用例，最终 **24 pass / 5 fail**。
+A second run with the other group hard-capped to 20% (so the demand is
+genuinely over capacity) gives A 69.8 / 70.1 / 70.2% for min 0 / 30 / 60.
+Also flat. And a fair-share run (8 procs vs 40 procs) gives 9.6 / 11.6 /
+10.5 / 11.6% for min 0 / 25 / 50 / 75.
 
-| 用例 | 覆盖内容 | 对应的修复 |
-|---|---|---|
-| `lifetime` | 建组→放任务→删组（RMID 进 limbo）→立刻 offline CPU，5 轮 | `b9da8d04947d` 域移除时的 worker UAF |
-| `unmount` | 有任务的组直接 umount、10 轮 mount/unmount、重挂后旧组不残留 | `85d7e3d56e3d`、`002805c47336` |
-| `debugfs` | 读 256 个 MSC 的导出，交叉检查 IDR 与 num_rmids | 驱动探测路径 |
-| `size` | `/size` 随 CBM 变化；pseudo-locksetup 被拒 | `rdtgroup_size_show()` |
-| `exhaust` | 建满 31 组触发 `Out of CLOSIDs` | `closid_free`/`free_rmid` |
-| `mkdirfail` | 非法组名 + 50 轮 mkdir/rmdir | out_* 清理标签 |
+Verified along the way:
+- `MPAMF_MBW_IDR` (0x40) on the memory MSCs decodes HAS_MIN (bit 10) and
+  HAS_MAX (bit 11) set, BWA_WD = 0x0a, so the hardware claims support.
+- Dynamic debug shows the driver writing `MPAMCFG_MBW_MIN` (0x200):
+  `par w: msc 8..11 reg 0x200 val 0x8000` for a request of 50%.
+- A kprobe on `mpam_apply_config` shows `mbwmin=0x8000` in the `mpam_config`
+  reaching the driver.
+- `MPAMCFG_MBW_WINWD` (0x220), the accounting window the spec pairs with
+  min/max, is defined in both the OLK-6.6 and the 7.4 headers and written
+  by neither driver.
 
-`lifetime` 还有一条断言直接测 `46834056954a`：往 default 组写任务，
-`/tasks` 必须列出它（monitor-only 系统曾经因为 `is_closid_match()`
-被 `resctrl_arch_alloc_capable()` 门住而列不出来）。
+Conclusion: accepted, programmed, and not enforced on this platform. Worth
+reporting rather than working around.
 
-### 最终覆盖率
+### Mainline 7.4 comparison
 
-| 文件 | 行数 | 初始 | 最终 | 提升 |
-|---|---|---|---|---|
-| `fs/resctrl/ctrlmondata.c` | 266 | 6.82% | **76.32%** | +69.5 |
-| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **59.55%** | +38.9 |
-| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.57%** | +3.7 |
-| `mpam_resctrl.c` | 1032 | 23.06% | **45.83%** | +22.8 |
-| `mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
+Mainline resctrl has no `MB_MIN` resource at all - `RDT_RESOURCE_MBA` is the
+only memory resource in `include/linux/resctrl.h`. In
+`drivers/resctrl/mpam_devices.c` the `MBW_MIN` write is unconditional zero
+on every platform except NVIDIA T241 (`T241_FORCE_MBW_MIN_TO_ONE`), where
+the value is derived from the maximum rather than from the user. So the
+7.4 behaviour is "quietly ignore it"; OLK-6.6 exposes `MBMIN:` and writes
+the user's number to a register that does nothing. Neither enforces a
+minimum on this hardware.
 
-### `L3 max` 本轮新增失败
+### mpam_mba_iso.py - end-to-end cap
 
-`L3 max` 之前是通过的，这轮失败。它不是回归，是这个用例本身依赖硬件
-优先级能力是否"可观测"，跑多轮时结果会漂移（`0109569 mpam: Skip the
-bandwidth feature tests when the effect is not observable` 就是为此加的
-跳过逻辑，但覆盖不到这个路径）。待单独看。
+Victim memcached-class load and 16 streaming aggressors on the same node:
 
-## 追加二：bugfix 回归用例、生命周期、/size
+```
+1. victim alone                  15360 MB/s
+2. aggressor uncapped            victim 6656   aggressor 63.8 GB/s
+3. aggressor capped to 20%       victim 11392  aggressor 27.4 GB/s
+```
 
-又加了六个用例，最终 **24 pass / 5 fail**。
-
-| 用例 | 覆盖内容 | 对应的修复 |
-|---|---|---|
-| `lifetime` | 建组→放任务→删组（RMID 进 limbo）→立刻 offline CPU，5 轮 | `b9da8d04947d` 域移除时的 worker UAF |
-| `unmount` | 有任务的组直接 umount、10 轮 mount/unmount、重挂后旧组不残留 | `85d7e3d56e3d`、`002805c47336` |
-| `debugfs` | 读 256 个 MSC 的导出，交叉检查 IDR 与 num_rmids | 驱动探测路径 |
-| `size` | `/size` 随 CBM 变化；pseudo-locksetup 被拒 | `rdtgroup_size_show()` |
-| `exhaust` | 建满 31 组触发 `Out of CLOSIDs` | `closid_free` / `free_rmid` |
-| `mkdirfail` | 非法组名 + 50 轮 mkdir/rmdir | out_* 清理标签 |
-
-`lifetime` 还有一条断言直接测 `46834056954a`：往 default 组写任务，
-`/tasks` 必须列出它（monitor-only 系统曾经因为 `is_closid_match()`
-被 `resctrl_arch_alloc_capable()` 门住而列不出来）。
-
-### 最终覆盖率
-
-| 文件 | 行数 | 初始 | 最终 | 提升 |
-|---|---|---|---|---|
-| `fs/resctrl/ctrlmondata.c` | 266 | 6.82% | **76.32%** | +69.5 |
-| `fs/resctrl/rdtgroup.c` | 1931 | 20.61% | **59.55%** | +38.9 |
-| `fs/resctrl/monitor.c` | 350 | 42.86% | **46.57%** | +3.7 |
-| `mpam_resctrl.c` | 1032 | 23.06% | **45.83%** | +22.8 |
-| `mpam_devices.c` | 1489 | 11.28% | **27.13%** | +15.9 |
-
-### `L3 max` 本轮新增失败
-
-`L3 max` 之前是通过的，这轮失败。它不是回归，是这个用例本身依赖硬件
-优先级能力是否可观测，跑多轮时结果会漂移。待单独看。
+The cap reduced the aggressor by 57% and the victim recovered to 74% of its
+solo rate.

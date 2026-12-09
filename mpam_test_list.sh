@@ -55,6 +55,13 @@ commands=(
     "python3 mpam_main.py debugfs"
     "python3 mpam_main.py lifetime"
     "python3 mpam_main.py unmount"
+    "python3 mpam_main.py size"
+    "python3 mpam_main.py service"
+    "python3 mpam_main.py pattern"
+    "python3 mpam_main.py interference"
+    "python3 mpam_main.py mba_iso"
+    "python3 mpam_main.py mba_curve"
+    "python3 mpam_main.py mbw_min"
 )
 
 array_length=${#commands[@]}

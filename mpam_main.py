@@ -37,6 +37,12 @@ from mpam_debugfs import run_debugfs_test
 from mpam_lifetime import run_worker_domain_test
 from mpam_unmount import run_unmount_test
 from mpam_size import run_size_test
+from mpam_service import run_service_test
+from mpam_pattern import run_pattern_test
+from mpam_interference import run_interference_test
+from mpam_mba_iso import run_mba_test as run_mba_iso_test
+from mpam_mba_curve import run_mba_curve_test
+from mpam_mbw_min import run_mbw_min_test
 from mpam_stress import run_hotplug_test, run_race_test
 
 resctrl_path = "/sys/fs/resctrl"
@@ -211,6 +217,30 @@ def mpam_test_main(argv):
 
     if "size" in argv:
         if run_size_test():
+            return -1
+
+    if "service" in argv:
+        if run_service_test():
+            return -1
+
+    if "pattern" in argv:
+        if run_pattern_test():
+            return -1
+
+    if "interference" in argv:
+        if run_interference_test():
+            return -1
+
+    if "mba_iso" in argv:
+        if run_mba_iso_test():
+            return -1
+
+    if "mba_curve" in argv:
+        if run_mba_curve_test():
+            return -1
+
+    if "mbw_min" in argv:
+        if run_mbw_min_test():
             return -1
 
     if "hotplug" in argv:
