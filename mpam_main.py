@@ -46,6 +46,8 @@ from mpam_mbw_min import run_mbw_min_test
 from mpam_mon_groups import run_mon_groups_test
 from mpam_kernfs import run_kernfs_test
 from mpam_domain_hotplug import run_domain_hotplug_test
+from mpam_suspend import run_suspend_test
+from mpam_reclaim_threshold import run_reclaim_threshold_test
 from mpam_stress import run_hotplug_test, run_race_test
 
 resctrl_path = "/sys/fs/resctrl"
@@ -256,6 +258,14 @@ def mpam_test_main(argv):
 
     if "domain_hotplug" in argv:
         if run_domain_hotplug_test():
+            return -1
+
+    if "suspend" in argv:
+        if run_suspend_test():
+            return -1
+
+    if "reclaim_threshold" in argv:
+        if run_reclaim_threshold_test():
             return -1
 
     if "hotplug" in argv:

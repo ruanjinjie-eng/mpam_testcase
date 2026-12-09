@@ -407,7 +407,56 @@ kprobe 计数（整节点一轮上下线）：
 `mpam_msc_read_mbwu_l` / `mpam_msc_zero_mbwu_l` 仍为 0，因为本平台用 32 位
 MBWU 计数器，不走 long counter 分支。
 
-### CSU 空组读数非零：定性为"计数器未复位"
+### CSU 空组读数非零：**此结论作废**（测试库自身污染）
+
+最终定性：这不是内核问题，是 `mpam_lib.py` 的 `raise_reclaim_threshold()`
+在每次 mount 后把 `max_threshold_occupancy` 写成整个 L3 大小
+（23855104）造成的。该值语义是"occupancy 低于它才回收 RMID"，设成 cache
+大小等于永久关闭回收，于是每个新组都复用同一个被钉死的 RMID，读到旧值。
+
+带调试打印的实测（`pr_info` 临时加在 `update_rmid_limits()`）：
+
+```
+DBG rmid_limits: level=3 size=23855104 num_idx=32 partid_max=31
+                 intpartid_max=31 pmg_max=0 -> threshold=745472
+```
+
+内核开机算的是**正确的 745472**；手动 mount 后读也是 745472；调用
+`mpam_lib.raise_reclaim_threshold()` 之后变成 23855104。三者对照即证明。
+
+主线 7.4 的 `resctrl_arch_system_num_rmid_idx()` 是纯算术
+`(pmg_max+1)*(partid_max+1)`，OLK 用 `get_num_reqpartid()` 惰性初始化，
+但开机实测两者结果一致（32），都不存在该缺陷。
+
+处理（已全部完成并验证）：
+
+1. 删除 `mpam_lib.raise_reclaim_threshold()` 及其调用。
+2. 删除 `mpam_csu_reset.py` 和 runner 里的入口。
+3. 撤掉 `update_rmid_limits()` 里的临时 `pr_info`，重编干净内核并重启。
+4. 新增 `mpam_reclaim_threshold.py` 作为守卫：mount 后直接读阈值，
+   断言它低于 cache 大小，且建/删组不会改变它。
+
+干净内核实测：
+
+| 情境 | 阈值 |
+|---|---|
+| 开机计算（调试打印确认） | 745472 |
+| 手动 mount 后 | 745472 |
+| 一轮建/删组之后 | 745472 |
+| `mpam_reclaim_threshold` | Pass |
+
+RMID 复用行为也随之变正常：
+
+```
+a1 closid=1 rmid=1  occ=1019904
+a2 closid=2 rmid=2  occ=0        <- 新 RMID，不继承
+```
+
+回归：`err kernfs mon_groups lifetime unmount size` 全 rc=0。
+
+以下为作废的原始记录，保留以说明排除过程：
+
+---
 
 结论：**是 CSU 计数器在 PARTID 复用时没有清零，不是 CSU 窗口语义。**
 

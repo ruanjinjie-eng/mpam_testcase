@@ -450,43 +450,6 @@ def mount_resctrl_fs(mount_option):
         print("Fail: %s" % test_info)
         return -1
 
-    raise_reclaim_threshold()
-
     print("Pass: %s" % test_info)
     return 0
 
-def raise_reclaim_threshold():
-    """Raise max_threshold_occupancy to the kernel's cap.
-
-    Mainline holds a deleted group's RMID in limbo until its occupancy
-    reads below the reclaim threshold (real hardware occupancy decays,
-    emulation's does not), so the suite's create/remove churn would
-    exhaust the halved-under-CDP RMID pool with un-reclaimable entries.
-    Try the L3 size first; mainline caps the value at the smallest
-    monitored cache instance and reports the cap in last_cmd_status,
-    which is then used for the retry.
-    """
-    import re
-
-    path = resctrl_path + "/info/L3_MON/max_threshold_occupancy"
-    if not os.path.exists(path):
-        return
-
-    try:
-        size_kb = get_cache_size(0, "L3")
-        size = int(size_kb[:-1]) << 10
-    except (OSError, ValueError):
-        return
-
-    if not os.system("echo %d > %s" % (size, path)):
-        return
-
-    try:
-        with open(resctrl_path + "/info/last_cmd_status") as f:
-            status = f.read()
-
-        limit = int(re.search(r"of (\d+) bytes", status).group(1))
-    except (OSError, AttributeError, ValueError):
-        return
-
-    os.system("echo %d > %s" % (limit, path))
