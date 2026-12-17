@@ -114,9 +114,11 @@ def find_mon_dom(ctrl_group, resource):
     The mainline driver names mon_L3_* after the monitor component id,
     which may differ from the sysfs cache id (OLK uses the cache id), so
     enumerate the directory instead of computing the id where possible.
+    MB events are exposed by the L3 monitor component (mon_L3_*).
     """
+    mon_resource = "L3" if resource == "MB" else resource
     mon_dir = ("%s/%s/mon_data" % (resctrl_path, ctrl_group))
-    prefix = ("mon_%s_" % resource)
+    prefix = ("mon_%s_" % mon_resource)
 
     try:
         for d in os.listdir(mon_dir):
@@ -324,8 +326,7 @@ def find_cpu_to_cache_sharelist(cpuno, resource):
     return cpu_list
 
 def read_resource_monitor_val(ctrl_group, resource, id, monitor):
-    monitor_p = ("%s/%s/mon_data/mon_%s_%02d/%s" %
-                (resctrl_path, ctrl_group, resource, id, monitor))
+    monitor_p = monitor_val_path(ctrl_group, resource, id, monitor)
 
     fp = open(monitor_p)
     val = fp.read()
@@ -334,21 +335,30 @@ def read_resource_monitor_val(ctrl_group, resource, id, monitor):
     return int(val)
 
 def monitor_val_path(ctrl_group, resource, dom_id, monitor):
+    mon_resource = "L3" if resource == "MB" else resource
     return ("%s/%s/mon_data/mon_%s_%02d/%s" %
-            (resctrl_path, ctrl_group, resource, dom_id, monitor))
+            (resctrl_path, ctrl_group, mon_resource, dom_id, monitor))
 
 def read_monitor_val(cpuno, resource, ctrl_group, monitor, dom_id=-1):
-    if resource[0] == 'L':
-        dom_id = find_cpu_to_cacheid(cpuno, resource)
-        # velinux/arm64: mon_L3_* is node-keyed; prefer the node domain.
-        node_dom = mon_dom_for_cpu(cpuno, resource)
-        if node_dom >= 0 and os.path.exists(monitor_val_path(ctrl_group, resource, node_dom, monitor)):
-            dom_id = node_dom
-
-    # Prefer the per-cpu domain dir named by the sysfs cache id; mainline
-    # names mon_L3_* after the monitor component id, so fall back to the
-    # first mon_<resource>_* dir that actually exists.
-    if not os.path.exists(monitor_val_path(ctrl_group, resource, dom_id, monitor)):
+    # Pick the monitor domain for this CPU: prefer the directory keyed by
+    # the CPU's sysfs cache id (current kernels, mon_L3_<cache_id>), then
+    # the NUMA node domain (kernels before the monitor-domain fix), then
+    # an explicitly requested domain and finally the first existing
+    # mon_<resource>_* directory.
+    if resource[0] == 'L' or resource == "MB":
+        sel = "L3" if resource == "MB" else resource
+        cand = find_cpu_to_cacheid(cpuno, sel)
+        if not os.path.exists(monitor_val_path(ctrl_group, resource, cand, monitor)):
+            node_dom = mon_dom_for_cpu(cpuno, resource)
+            if node_dom >= 0 and os.path.exists(
+                    monitor_val_path(ctrl_group, resource, node_dom, monitor)):
+                cand = node_dom
+        if os.path.exists(monitor_val_path(ctrl_group, resource, cand, monitor)):
+            dom_id = cand
+        else:
+            dom_id = -1
+    if dom_id < 0 or not os.path.exists(
+            monitor_val_path(ctrl_group, resource, dom_id, monitor)):
         glob_dom = find_mon_dom(ctrl_group, resource)
         if glob_dom >= 0:
             dom_id = glob_dom
