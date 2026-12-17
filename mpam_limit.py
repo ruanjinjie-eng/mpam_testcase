@@ -39,6 +39,14 @@ def get_closid_number():
     return -1
 
 def get_pmg_number():
+    """PMG/RMID slots per CLOSID derived from info (velinux HIP12 quirk may force 1)."""
+    try:
+        nr = int(open(resctrl_path + "/info/L3_MON/num_rmids").read())
+        nc = int(open(resctrl_path + "/info/L3/num_closids").read())
+        if nc > 0 and nr >= nc:
+            return nr // nc
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
     return 4
 
 def get_rmid_group(ctrl_grp, mon_group):
@@ -99,6 +107,19 @@ def run_limit_test():
 
     partid = get_closid_number()
     pmg = get_pmg_number()
+    if pmg <= 1:
+        print("INFO: pmg slots per CLOSID = %d (PMG range shrunk to 0 on HIP12); "
+              "monitor groups are not allocatable" % pmg)
+        # Control groups alone still work: verify creation up to CLOSID limit.
+        for i in range(1, min(partid, 5)):
+            if mpam_lib.mkdir_ctrl_group("p%d" % i, ""):
+                print("Fail: Check run_limit_test")
+                return -1
+        for i in range(1, min(partid, 5)):
+            if mpam_lib.rmdir_ctrl_group("p%d" % i, ""):
+                return -1
+        print("Pass: Check run_limit_test (pmg_max=0, control-group path only)")
+        return 0
 
     size = read_threshold("L3")
     if size > 0:
@@ -111,7 +132,7 @@ def run_limit_test():
     # create mon_group under root ctrl group
     print("ctrl_grp root rmid: %d" % get_rmid_group("", ""))
 
-    for j in range(1, 4):
+    for j in range(1, pmg):
         mon_group = ("m%d" % j)
         if mpam_lib.mkdir_ctrl_group("", mon_group):
             return -1

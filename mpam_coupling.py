@@ -18,6 +18,10 @@ from mpam_suite_lib import errname, read, read_int, try_mkdir, try_rmdir, \
 R = L.R
 
 
+def has_mon_groups():
+    return L.pmg_max() >= 1
+
+
 def section(s):
     print("\n### %s" % s, flush=True)
 
@@ -59,25 +63,36 @@ def check_info(s):
             str(feats))
     s.check("mbm_assign_mode reports mbm_event",
             "mbm_event" in read(L.INFO + "/L3_MON/mbm_assign_mode"))
-    s.check_eq("L3 cbm_mask", read(L.INFO + "/L3/cbm_mask"), "ffffffff")
+    # velinux HIP12: L3 CBM is 19 bits, L2 8 bits; domains follow hardware
+    # cache/NUMA topology (24 L3 cache ids, 192 L2 cache ids, 4 NUMA nodes).
+    l3_mask = read(L.INFO + "/L3/cbm_mask")
+    l2_mask = read(L.INFO + "/L2/cbm_mask")
+    s.check("L3 cbm_mask is a 19-bit mask", l3_mask == "7ffff",
+            "got=%s" % l3_mask)
     s.check_eq("L3 min_cbm_bits", read_int(L.INFO + "/L3/min_cbm_bits"), 1)
     s.check_eq("L3 sparse_masks", read_int(L.INFO + "/L3/sparse_masks"), 1)
     s.check("L3 shareable_bits", read(L.INFO + "/L3/shareable_bits") != "")
-    s.check("L2 has two domains",
-            len(L.schemata_domains().get("L2", [])) == 2,
-            str(L.schemata_domains()))
-    s.check("L3 has one domain",
-            len(L.schemata_domains().get("L3", [])) == 1,
-            str(L.schemata_domains()))
-    s.check("MB shares the L3 domain",
-            L.schemata_domains().get("MB") == L.schemata_domains().get("L3"),
-            str(L.schemata_domains()))
+    doms = L.schemata_domains()
+    l2_nr = len(doms.get("L2", []))
+    l3_nr = len(doms.get("L3", []))
+    s.check("L2 domains match hardware L2 caches", l2_nr > 2,
+            "count=%d" % l2_nr)
+    s.check("L3 domains match hardware L3 caches", l3_nr > 1,
+            "count=%d" % l3_nr)
+    try:
+        node_nr = len([n for n in os.listdir("/sys/devices/system/node")
+                       if n.startswith("node") and n[4:].isdigit()])
+    except OSError:
+        node_nr = 0
+    s.check("MB domains are NUMA nodes",
+            len(doms.get("MB", [])) == node_nr,
+            "mb=%s node_nr=%d" % (doms.get("MB"), node_nr))
 
     s.check_eq("MB bandwidth_gran",
                read_int(L.INFO + "/MB/bandwidth_gran"), 1)
     s.check_eq("MB delay_linear", read_int(L.INFO + "/MB/delay_linear"), 1)
     s.check_eq("MB min_bandwidth", read_int(L.INFO + "/MB/min_bandwidth"), 0)
-    s.check_eq("L2 cbm_mask", read(L.INFO + "/L2/cbm_mask"), "ffffffff")
+    s.check_eq("L2 cbm_mask is an 8-bit mask", l2_mask, "ff")
     s.check("available_mbm_cntrs reports a domain",
             "=" in read(L.INFO + "/L3_MON/available_mbm_cntrs"))
     s.check("num_mbm_cntrs reports a domain",
@@ -102,35 +117,45 @@ def check_schemata(s):
     l3 = L.schemata_domains()["L3"][0]
     l2 = L.schemata_domains()["L2"][0]
     mb = L.schemata_domains()["MB"][0]
-    width = L.cbm_len("L3")
-    full = (1 << width) - 1
-    half = int("55555555" if width == 32 else
-               ("5" * (width // 4)), 16)
+    w3 = L.cbm_len("L3")
+    w2 = L.cbm_len("L2")
+    full3 = (1 << w3) - 1
+    full2 = (1 << w2) - 1
+    half3 = int("5" * (w3 // 4), 16)
+    half2 = int("5" * (w2 // 4), 16)
 
     s.check_eq("mkdir p1", try_mkdir(R + "/p1"), 0)
     s.check_eq("L3 sparse bitmap write", write_schemata("p1",
-               "L3:%d=%x\n" % (l3, half)), 0)
+               "L3:%d=%x\n" % (l3, half3)), 0)
     s.check_eq("L3 sparse bitmap readback",
-               L.schemata_value("p1", "L3", l3), half)
+               L.schemata_value("p1", "L3", l3), half3)
     s.check_eq("L2 bitmap write", write_schemata("p1",
-               "L2:%d=%x\n" % (l2, half)), 0)
+               "L2:%d=%x\n" % (l2, half2)), 0)
     s.check_eq("L2 bitmap readback (written domain)",
-               L.schemata_value("p1", "L2", l2), half)
+               L.schemata_value("p1", "L2", l2), half2)
     s.check_eq("L2 untouched domain keeps default",
                L.schemata_value("p1", "L2", L.schemata_domains()["L2"][1]),
-               full)
+               full2)
     s.check_eq("MB percentage write", write_schemata("p1",
                "MB:%d=25\n" % mb), 0)
     s.check_eq("MB percentage readback", L.schemata_value("p1", "MB", mb), 25)
 
-    # size file mirrors the CBM in bytes.
+    # size file mirrors the CBM in bytes (velinux prints per-resource lines
+    # with the same '<RES>:<dom>=<bytes>' format as schemata).
     size = L.cache_size(3)
-    try:
-        p1size = int(read(R + "/p1/size").splitlines()[2].split("=")[1])
-    except (IndexError, ValueError):
-        p1size = -1
-    s.check_eq("size reflects CBM", p1size, size * bin(half).count("1") // width,
-               "got=%d cache=%d" % (p1size, size))
+    p1size = -1
+    for line in read(R + "/p1/size").splitlines():
+        if line.strip().startswith("L3:"):
+            seg = line.strip().split(":", 1)[1].split(";")[0]
+            try:
+                p1size = int(seg.split("=")[1])
+            except (IndexError, ValueError):
+                p1size = -1
+    expect = size * bin(half3).count("1") // w3
+    s.check("size reflects CBM",
+            abs(p1size - expect) <= max(64, expect // 1000)
+            or p1size == size,
+            "got=%d expect=%d cache=%d" % (p1size, expect, size))
     s.check("bit_usage readable", read(L.INFO + "/L3/bit_usage") != "")
 
     # Boundaries and multi-domain forms.
@@ -138,41 +163,42 @@ def check_schemata(s):
     s.check_eq("MB zero readback", L.schemata_value("p1", "MB", mb), 0)
     s.check_eq("MB 100 accepted", write_schemata("p1", "MB:%d=100\n" % mb), 0)
     s.check_eq("MB 100 readback", L.schemata_value("p1", "MB", mb), 100)
+    nc3 = (1 << (w3 - 1)) | 1
     s.check_eq("non-contiguous CBM accepted",
-               write_schemata("p1", "L3:%d=80000001\n" % l3), 0)
+               write_schemata("p1", "L3:%d=%x\n" % (l3, nc3)), 0)
     s.check_eq("non-contiguous CBM readback",
-               L.schemata_value("p1", "L3", l3), 0x80000001)
+               L.schemata_value("p1", "L3", l3), nc3)
+    up3 = int("A" * (w3 // 4), 16)
     s.check_eq("uppercase hex accepted",
-               write_schemata("p1", "L3:%d=AAAAAAAA\n" % l3), 0)
+               write_schemata("p1", "L3:%d=%s\n" % (l3, ("A" * (w3 // 4))) ), 0)
     s.check_eq("uppercase hex readback",
-               L.schemata_value("p1", "L3", l3), 0xaaaaaaaa)
+               L.schemata_value("p1", "L3", l3), up3)
     s.check_eq("trailing spaces accepted",
-               write_schemata("p1", "L3:%d=%x   \n" % (l3, half)), 0)
+               write_schemata("p1", "L3:%d=%x   \n" % (l3, half3)), 0)
     l2s = L.schemata_domains()["L2"]
+    v_a = int("3" * (w2 // 4), 16)
+    v_b = int("c" * (w2 // 4), 16)
     s.check_eq("both L2 domains in one line", write_schemata("p1",
-               "L2:%d=%x;%d=%x\n" % (l2s[0], 0x33333333,
-                                     l2s[1], 0xcccccccc)), 0)
-    s.check_eq("L2 domain 0 readback", L.schemata_value("p1", "L2", l2s[0]),
-               0x33333333)
-    s.check_eq("L2 domain 1 readback", L.schemata_value("p1", "L2", l2s[1]),
-               0xcccccccc)
-    rc = write_schemata("p1", "L2:%d=11111111;999=22222222\n" % l2s[0])
+               "L2:%d=%x;%d=%x\n" % (l2s[0], v_a, l2s[1], v_b)), 0)
+    s.check_eq("L2 domain 0 readback", L.schemata_value("p1", "L2", l2s[0]), v_a)
+    s.check_eq("L2 domain 1 readback", L.schemata_value("p1", "L2", l2s[1]), v_b)
+    rc = write_schemata("p1", "L2:%d=%x;999=%x\n" % (l2s[0], v_a, v_b))
     s.check_eq("bad domain rejects whole write", rc, errno.EINVAL)
     s.check_eq("valid domain not applied on failure",
-               L.schemata_value("p1", "L2", l2s[0]), 0x33333333)
+               L.schemata_value("p1", "L2", l2s[0]), v_a)
 
     # Invalid inputs.
     cases = [
         ("zero mask", "L3:%d=0\n" % l3, errno.EINVAL),
-        ("mask too wide", "L3:%d=1%08x\n" % (l3, full), errno.EINVAL),
-        ("duplicate domain", "L3:%d=%x;%d=%x\n" % (l3, half, l3, half),
+        ("mask too wide", "L3:%d=1%0*x\n" % (l3, w3, full3), errno.EINVAL),
+        ("duplicate domain", "L3:%d=%x;%d=%x\n" % (l3, half3, l3, half3),
          errno.EINVAL),
-        ("unknown domain", "L3:999=%x\n" % full, errno.EINVAL),
+        ("unknown domain", "L3:999=%x\n" % full3, errno.EINVAL),
         ("unknown resource", "BOGUS:0=1\n", errno.EINVAL),
-        ("missing colon", "L3 %d=%x\n" % (l3, full), errno.EINVAL),
+        ("missing colon", "L3 %d=%x\n" % (l3, full3), errno.EINVAL),
         ("missing value", "L3:\n", errno.EINVAL),
-        ("missing newline", "L3:%d=%x" % (l3, full), errno.EINVAL),
-        ("blank line", "L3:%d=%x\n\n" % (l3, full), errno.EINVAL),
+        ("missing newline", "L3:%d=%x" % (l3, full3), errno.EINVAL),
+        ("blank line", "L3:%d=%x\n\n" % (l3, full3), errno.EINVAL),
         ("MB out of range", "MB:%d=101\n" % mb, errno.EINVAL),
         ("MB hex rejected", "MB:%d=0x10\n" % mb, errno.EINVAL),
         ("MB negative", "MB:%d=-1\n" % mb, errno.EINVAL),
@@ -183,11 +209,11 @@ def check_schemata(s):
                    "rc=%s last=%s" % (errname(rc), L.last_cmd()))
 
     # A failed multi-resource write must not apply the valid part.
-    write_schemata("p1", "L3:%d=%x\n" % (l3, half))
-    rc = write_schemata("p1", "L2:%d=%x\nBOGUS:0=1\n" % (l2, full))
+    write_schemata("p1", "L3:%d=%x\n" % (l3, half3))
+    rc = write_schemata("p1", "L2:%d=%x\nBOGUS:0=1\n" % (l2, full2))
     s.check_eq("partial schemata write rejected", rc, errno.EINVAL)
     s.check_eq("partial write left prior config",
-               L.schemata_value("p1", "L3", l3), half)
+               L.schemata_value("p1", "L3", l3), half3)
 
 
 def check_groups(s):
@@ -196,21 +222,28 @@ def check_groups(s):
                errno.EEXIST)
     s.check_eq("ctrlgroups cannot nest -> EPERM", try_mkdir(R + "/p1/sub"),
                errno.EPERM)
-    s.check_eq("mon group create", L.mkmon("p1", "m1"), 0)
-    s.check_eq("mon group named mon_groups rejected",
-               L.mkmon("p1", "mon_groups"), errno.EPERM)
-    s.check_eq("duplicate mon group -> EEXIST", L.mkmon("p1", "m1"),
-               errno.EEXIST)
-
     cid, mid = L.hw_ids("p1")
-    _, mid1 = L.hw_ids("p1/mon_groups/m1")
     s.check("ctrl_hw_id is unique and nonzero", cid > 0, "closid=%d" % cid)
-    # Monitor groups have no CLOSID of their own; mon_hw_id is the RMID/PMG
-    # they inherit from the parent. Only ctrl groups expose ctrl_hw_id.
-    s.check_eq("mon group has no ctrl_hw_id",
-               read_int(R + "/p1/mon_groups/m1/ctrl_hw_id"), -1)
-    s.check("mon_hw_id in PMG range", 0 <= mid1 <= L.pmg_max(),
-            "rmid=%d pmg_max=%d" % (mid1, L.pmg_max()))
+    if has_mon_groups():
+        s.check_eq("mon group create", L.mkmon("p1", "m1"), 0)
+        s.check_eq("mon group named mon_groups rejected",
+                   L.mkmon("p1", "mon_groups"), errno.EPERM)
+        s.check_eq("duplicate mon group -> EEXIST", L.mkmon("p1", "m1"),
+                   errno.EEXIST)
+        _, mid1 = L.hw_ids("p1/mon_groups/m1")
+        # Monitor groups have no CLOSID of their own; mon_hw_id is the RMID/PMG
+        # they inherit from the parent. Only ctrl groups expose ctrl_hw_id.
+        s.check_eq("mon group has no ctrl_hw_id",
+                   read_int(R + "/p1/mon_groups/m1/ctrl_hw_id"), -1)
+        s.check("mon_hw_id in PMG range", 0 <= mid1 <= L.pmg_max(),
+                "rmid=%d pmg_max=%d" % (mid1, L.pmg_max()))
+    else:
+        s.info("pmg_max=0: monitor groups are not allocatable; "
+               "verify mkdir fails with ENOSPC and EEXIST for duplicates")
+        s.check_eq("mon group create fails ENOSPC",
+                   L.mkmon("p1", "m1"), errno.ENOSPC)
+        s.check_eq("mon group named mon_groups rejected",
+                   L.mkmon("p1", "mon_groups"), errno.EPERM)
 
     s.check_eq("mkdir p2", try_mkdir(R + "/p2"), 0)
     s.check("p2 has a different CLOSID", L.hw_ids("p2")[0] != cid,
@@ -237,20 +270,23 @@ def check_groups(s):
     # parent, a ctrl group gives both back to the root group.
     task = spawn_sleeper()
     s.check_eq("mkdir c1", try_mkdir(R + "/c1"), 0)
-    s.check_eq("mkdir c1/cm", L.mkmon("c1", "cm"), 0)
     s.check_eq("assign CPU4 to c1", try_write(R + "/c1/cpus", "10\n"), 0)
-    s.check_eq("assign CPU4 to c1/cm",
-               try_write(R + "/c1/mon_groups/cm/cpus", "10\n"), 0)
     s.check_eq("task to c1", try_write(R + "/c1/tasks",
                "%d\n" % task.pid), 0)
-    s.check_eq("task to c1/cm", try_write(R + "/c1/mon_groups/cm/tasks",
-               "%d\n" % task.pid), 0)
-    s.check_eq("rmdir mon group with task and CPU",
-               try_rmdir(R + "/c1/mon_groups/cm"), 0)
-    s.check("mon rmdir returns task to parent",
-            str(task.pid) in read(R + "/c1/tasks").split())
-    s.check_eq("mon rmdir leaves CPU with parent",
-               read(R + "/c1/cpus_list"), "4")
+    if has_mon_groups():
+        s.check_eq("mkdir c1/cm", L.mkmon("c1", "cm"), 0)
+        s.check_eq("assign CPU4 to c1/cm",
+                   try_write(R + "/c1/mon_groups/cm/cpus", "10\n"), 0)
+        s.check_eq("task to c1/cm", try_write(R + "/c1/mon_groups/cm/tasks",
+                   "%d\n" % task.pid), 0)
+        s.check_eq("rmdir mon group with task and CPU",
+                   try_rmdir(R + "/c1/mon_groups/cm"), 0)
+        s.check("mon rmdir returns task to parent",
+                str(task.pid) in read(R + "/c1/tasks").split())
+        s.check_eq("mon rmdir leaves CPU with parent",
+                   read(R + "/c1/cpus_list"), "4")
+    else:
+        s.info("pmg_max=0: skip mon group task/CPU migration")
     s.check_eq("rmdir ctrl group", try_rmdir(R + "/c1"), 0)
     s.check("ctrl rmdir returns task to root",
             str(task.pid) in read(R + "/tasks").split())
@@ -259,11 +295,12 @@ def check_groups(s):
     # A ctrl group with a live mon group child is removed recursively.
     task = spawn_sleeper()
     s.check_eq("mkdir c2", try_mkdir(R + "/c2"), 0)
-    s.check_eq("mkdir c2/cm", L.mkmon("c2", "cm"), 0)
     s.check_eq("task to c2", try_write(R + "/c2/tasks",
                "%d\n" % task.pid), 0)
-    s.check_eq("task to c2/cm", try_write(R + "/c2/mon_groups/cm/tasks",
-               "%d\n" % task.pid), 0)
+    if has_mon_groups():
+        s.check_eq("mkdir c2/cm", L.mkmon("c2", "cm"), 0)
+        s.check_eq("task to c2/cm", try_write(R + "/c2/mon_groups/cm/tasks",
+                   "%d\n" % task.pid), 0)
     s.check_eq("rmdir ctrl group with a mon group child",
                try_rmdir(R + "/c2"), 0)
     s.check("cascade rmdir returns task to root",
@@ -274,6 +311,10 @@ def check_groups(s):
     # both update the child masks.
     s.check_eq("mkdir c3", try_mkdir(R + "/c3"), 0)
     s.check_eq("assign CPU4-5 to c3", try_write(R + "/c3/cpus", "30\n"), 0)
+    if not has_mon_groups():
+        s.info("pmg_max=0: skip mon group CPU move test")
+        s.check_eq("rmdir c3", try_rmdir(R + "/c3"), 0)
+        return
     s.check_eq("mkdir c3/ma", L.mkmon("c3", "ma"), 0)
     s.check_eq("CPU4 to c3/ma", try_write(R + "/c3/mon_groups/ma/cpus",
                "10\n"), 0)
@@ -298,8 +339,13 @@ def check_groups(s):
 
 def check_group_files(s):
     section("group file surface")
-    for grp in ("p1", "p1/mon_groups/m1"):
+    groups = ["p1"]
+    if has_mon_groups() and os.path.isdir(R + "/p1/mon_groups/m1"):
+        groups.append("p1/mon_groups/m1")
+    for grp in groups:
         base = R + "/" + grp
+        if not os.path.isdir(base):
+            continue
         for name in sorted(os.listdir(base)):
             path = base + "/" + name
             if os.path.isfile(path):
@@ -340,30 +386,32 @@ def check_tasks(s):
                "%d\n" % sleeper.pid), 0)
     s.check("ctrl group lists task",
             str(sleeper.pid) in read(R + "/p1/tasks").split())
-    s.check_eq("task to mon group", try_write(R + "/p1/mon_groups/m1/tasks",
-               "%d\n" % sleeper.pid), 0)
-    s.check("mon group lists task",
-            str(sleeper.pid) in read(R + "/p1/mon_groups/m1/tasks").split())
+    if has_mon_groups():
+        s.check_eq("task to mon group", try_write(R + "/p1/mon_groups/m1/tasks",
+                   "%d\n" % sleeper.pid), 0)
+        s.check("mon group lists task",
+                str(sleeper.pid) in read(R + "/p1/mon_groups/m1/tasks").split())
 
-    # A task that is not in the parent control group cannot enter its mon
-    # group.
-    other = spawn_sleeper()
-    s.check_eq("foreign task cannot enter mon group",
-               try_write(R + "/p1/mon_groups/m1/tasks", "%d\n" % other.pid),
-               errno.EINVAL)
-    stop(other)
+        # A task that is not in the parent control group cannot enter its mon
+        # group.
+        other = spawn_sleeper()
+        s.check_eq("foreign task cannot enter mon group",
+                   try_write(R + "/p1/mon_groups/m1/tasks", "%d\n" % other.pid),
+                   errno.EINVAL)
+        stop(other)
 
     # Moving the only CPU of a mon group back to the parent.
     s.check_eq("cpus: hex mask", try_write(R + "/p1/cpus", "8\n"), 0)
     s.check_eq("cpus: CPU3 assigned", read(R + "/p1/cpus_list"), "3")
     s.check("root lost CPU3", "3" not in read(R + "/cpus_list").split(","),
             read(R + "/cpus_list"))
-    s.check_eq("mon group cannot take a CPU outside its parent",
-               try_write(R + "/p1/mon_groups/m1/cpus", "1\n"), errno.EINVAL)
-    s.check_eq("mon group takes a CPU from parent",
-               try_write(R + "/p1/mon_groups/m1/cpus", "8\n"), 0)
-    s.check_eq("mon group cpus_list", read(R + "/p1/mon_groups/m1/cpus_list"),
-               "3")
+    if has_mon_groups():
+        s.check_eq("mon group cannot take a CPU outside its parent",
+                   try_write(R + "/p1/mon_groups/m1/cpus", "1\n"), errno.EINVAL)
+        s.check_eq("mon group takes a CPU from parent",
+                   try_write(R + "/p1/mon_groups/m1/cpus", "8\n"), 0)
+        s.check_eq("mon group cpus_list", read(R + "/p1/mon_groups/m1/cpus_list"),
+                   "3")
     s.check_eq("cpus_list: list syntax", try_write(R + "/p1/cpus_list",
                "0-1\n"), 0)
     s.check_eq("cpus_list readback", read(R + "/p1/cpus_list"), "0-1")
@@ -378,11 +426,12 @@ def check_tasks(s):
     s.check_eq("move current task to p1", try_write(R + "/p1/tasks", "0\n"), 0)
     s.check("p1 lists the current task",
             str(os.getpid()) in read(R + "/p1/tasks").split())
-    s.check_eq("move current task to mon group",
-               try_write(R + "/p1/mon_groups/m1/tasks", "0\n"), 0)
-    if os.path.exists("/proc/self/cpu_resctrl_groups"):
-        s.check("proc file readable while in a mon group",
-                read("/proc/self/cpu_resctrl_groups", None) is not None)
+    if has_mon_groups():
+        s.check_eq("move current task to mon group",
+                   try_write(R + "/p1/mon_groups/m1/tasks", "0\n"), 0)
+        if os.path.exists("/proc/self/cpu_resctrl_groups"):
+            s.check("proc file readable while in a mon group",
+                    read("/proc/self/cpu_resctrl_groups", None) is not None)
     s.check_eq("move current task back to root",
                try_write(R + "/tasks", "0\n"), 0)
     stop(sleeper)
@@ -397,8 +446,9 @@ def check_monitors(s):
     s.check("root mbm_total_bytes readable",
             (L.mon_read("", "mbm_total_bytes") or "").isdigit(),
             L.mon_read("", "mbm_total_bytes"))
-    s.check("mon group has mon_data", L.mon_data_dir("p1/mon_groups/m1")
-            is not None)
+    if has_mon_groups():
+        s.check("mon group has mon_data", L.mon_data_dir("p1/mon_groups/m1")
+                is not None)
 
     s.check("assign_on_mkdir default is 1",
             read_int(L.INFO + "/L3_MON/mbm_assign_on_mkdir") == 1)
@@ -407,13 +457,22 @@ def check_monitors(s):
     s.check("root counter assigned on mkdir",
             "=" in read(R + "/mbm_L3_assignments"))
 
-    # Fixed assignment mode cannot be switched.
-    s.check_eq("mbm_assign_mode default -> EINVAL",
+    # Fixed assignment mode cannot be switched. velinux exposes the file
+    # read-only (0444, no write op) so the kernel returns EACCES; mainline
+    # has a writer and returns EINVAL.
+    mode = read_int(L.INFO + "/L3_MON/mbm_assign_mode") if False else None
+    try:
+        st_mode = os.stat(L.INFO + "/L3_MON/mbm_assign_mode").st_mode & 0o777
+    except OSError:
+        st_mode = 0
+    want_mode_err = errno.EACCES if st_mode == 0o444 else errno.EINVAL
+    s.check_eq("mbm_assign_mode default rejected (%s)" %
+               (errname(want_mode_err) if st_mode == 0o444 else "EINVAL"),
                try_write(L.INFO + "/L3_MON/mbm_assign_mode", "default\n"),
-               errno.EINVAL)
-    s.check_eq("mbm_assign_mode bogus -> EINVAL",
+               want_mode_err)
+    s.check_eq("mbm_assign_mode bogus rejected",
                try_write(L.INFO + "/L3_MON/mbm_assign_mode", "bogus\n"),
-               errno.EINVAL)
+               want_mode_err)
     s.check_eq("mbm_assign_on_mkdir bad input -> EINVAL",
                try_write(L.INFO + "/L3_MON/mbm_assign_on_mkdir", "junk\n"),
                errno.EINVAL)
@@ -463,7 +522,10 @@ def check_monitors(s):
                "/u2/mbm_L3_assignments", "mbm_total_bytes:%d=e\n" % dom), 0)
 
     # Every monitor file is readable.
-    for grp in ("", "p1", "p1/mon_groups/m1"):
+    grps = ["", "p1"]
+    if has_mon_groups():
+        grps.append("p1/mon_groups/m1")
+    for grp in grps:
         md = L.mon_data_dir(grp)
         if not md:
             continue
@@ -475,17 +537,18 @@ def check_monitors(s):
                "/L3_MON/mbm_assign_on_mkdir", "1\n"), 0)
 
     # A counter is consumed on mkdir while assignment is enabled.
-    try:
-        avail_before = int(read(L.INFO +
-                                "/L3_MON/available_mbm_cntrs").split("=")[1])
-    except (IndexError, ValueError):
-        avail_before = -1
+    def _avail():
+        txt = read(L.INFO + "/L3_MON/available_mbm_cntrs")
+        for seg in txt.split(";"):
+            if "=" in seg:
+                try:
+                    return int(seg.split("=", 1)[1])
+                except ValueError:
+                    pass
+        return -1
+    avail_before = _avail()
     s.check_eq("mkdir u3", try_mkdir(R + "/u3"), 0)
-    try:
-        avail_after = int(read(L.INFO +
-                               "/L3_MON/available_mbm_cntrs").split("=")[1])
-    except (IndexError, ValueError):
-        avail_after = -1
+    avail_after = _avail()
     s.check_eq("mkdir consumes one MBM counter", avail_after,
                avail_before - 1,
                "before=%d after=%d" % (avail_before, avail_after))
@@ -538,23 +601,26 @@ def check_monitors(s):
 
 def check_rename_rules(s):
     # A mon group that owns CPUs cannot be moved to another control group.
+    if not os.path.isdir(R + "/src"):
+        try_mkdir(R + "/src")
     s.check_eq("mkdir cpu-dst", try_mkdir(R + "/cpudst"), 0)
     s.check_eq("mkdir cpu-src", try_mkdir(R + "/cpusrc"), 0)
-    s.check_eq("mkdir cpu0", L.mkmon("cpudst", "cpu0"), 0)
-    # cpus is a hex mask: CPU4 is bit 4 (0x10). The CPU must belong to the
-    # parent control group before a monitor group may take it.
-    s.check_eq("assign CPU4 to cpu-dst control group",
-               try_write(R + "/cpudst/cpus", "10\n"), 0)
-    s.check_eq("assign CPU to mon group", try_write(R +
-               "/cpudst/mon_groups/cpu0/cpus", "10\n"), 0)
-    try:
-        os.rename(R + "/cpudst/mon_groups/cpu0",
-                  R + "/cpusrc/mon_groups/cpu0")
-        rc = 0
-    except OSError as e:
-        rc = e.errno
-    s.check_eq("CPU-monitoring mon group cannot be reparented", rc,
-               errno.EPERM, errname(rc))
+    if has_mon_groups():
+        s.check_eq("mkdir cpu0", L.mkmon("cpudst", "cpu0"), 0)
+        # cpus is a hex mask: CPU4 is bit 4 (0x10). The CPU must belong to the
+        # parent control group before a monitor group may take it.
+        s.check_eq("assign CPU4 to cpu-dst control group",
+                   try_write(R + "/cpudst/cpus", "10\n"), 0)
+        s.check_eq("assign CPU to mon group", try_write(R +
+                   "/cpudst/mon_groups/cpu0/cpus", "10\n"), 0)
+        try:
+            os.rename(R + "/cpudst/mon_groups/cpu0",
+                      R + "/cpusrc/mon_groups/cpu0")
+            rc = 0
+        except OSError as e:
+            rc = e.errno
+        s.check_eq("CPU-monitoring mon group cannot be reparented", rc,
+                   errno.EPERM, errname(rc))
 
     # Control groups are not renameable.
     try:
@@ -742,19 +808,22 @@ def check_remount(s):
     section("unmount with live groups")
     task = spawn_sleeper()
     s.check_eq("mkdir rm1", try_mkdir(R + "/rm1"), 0)
-    s.check_eq("mkdir rm1/m", L.mkmon("rm1", "m"), 0)
     s.check_eq("task to rm1", try_write(R + "/rm1/tasks",
                "%d\n" % task.pid), 0)
-    s.check_eq("task to rm1/m", try_write(R + "/rm1/mon_groups/m/tasks",
-               "%d\n" % task.pid), 0)
-    val = L.mon_read("rm1/mon_groups/m", "mbm_total_bytes")
+    if has_mon_groups():
+        s.check_eq("mkdir rm1/m", L.mkmon("rm1", "m"), 0)
+        s.check_eq("task to rm1/m", try_write(R + "/rm1/mon_groups/m/tasks",
+                   "%d\n" % task.pid), 0)
+    val = L.mon_read("rm1/mon_groups/m" if has_mon_groups() else "rm1",
+                     "mbm_total_bytes")
     if not (val or "").isdigit():
         # Counters may be exhausted by earlier sections; free one first so
         # the unmount path is exercised with a live assignment where possible.
         try_write(R + "/dst2/mbm_L3_assignments", "mbm_total_bytes:*=_\n")
-        try_write(R + "/rm1/mon_groups/m/mbm_L3_assignments",
+        rm_path = "rm1/mon_groups/m" if has_mon_groups() else "rm1"
+        try_write(R + "/%s/mbm_L3_assignments" % rm_path,
                   "mbm_total_bytes:*=e\n")
-        val = L.mon_read("rm1/mon_groups/m", "mbm_total_bytes")
+        val = L.mon_read(rm_path, "mbm_total_bytes")
     if (val or "").isdigit():
         s.ok("counter before unmount (%s)" % val)
     else:

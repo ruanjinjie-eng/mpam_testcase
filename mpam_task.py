@@ -42,6 +42,15 @@ def run_sleep():
 
     return proc
 
+
+def _pmg_slots():
+    try:
+        nr = int(open("/sys/fs/resctrl/info/L3_MON/num_rmids").read())
+        nc = int(open("/sys/fs/resctrl/info/L3/num_closids").read())
+        return nr // nc if nc else 1
+    except (OSError, ValueError, ZeroDivisionError):
+        return 1
+
 def run_task_test():
 
     local_task = os.getpid()
@@ -55,6 +64,23 @@ def run_task_test():
 
     if put_pid_resctrl(local_task, ctrl_group):
         return -1
+
+    # velinux HIP12: PMG range shrunk to 0 -> each CLOSID has one RMID used
+    # by the control group itself, monitor groups cannot be created.
+    if _pmg_slots() <= 1:
+        print("INFO: pmg_max=0: skip monitor-group task migration; "
+              "check control-group task move only")
+        proc0 = run_sleep()
+        if put_pid_resctrl(proc0.pid, ctrl_group):
+            return -1
+        task0 = cat_group_tasks(ctrl_group, None)
+        if str(proc0.pid) not in task0:
+            print("move task %d fail" % proc0.pid)
+            return -1
+        os.system("echo %d > /sys/fs/resctrl/tasks" % local_task)
+        proc0.wait()
+        print("Pass: Check task migration (control group only, pmg_max=0)")
+        return 0
 
     if mkdir_ctrl_group(ctrl_group, mon_group1):
         return -1
@@ -124,6 +150,10 @@ def get_cpuid_from_numa(numa_id):
 
 def run_sub_monitor_test():
 
+    if _pmg_slots() <= 1:
+        print("INFO: pmg_max=0: monitor groups unavailable; skip sub_mon")
+        return 0
+
     local_task = os.getpid()
 
     ctrl_group = "p1"
@@ -140,6 +170,7 @@ def run_sub_monitor_test():
     resource_l3 = "L3"
 
     monitor_list = {
+        # velinux/arm64 exposes mbm_total_bytes under L3_MON/mon_L3_*
         "MB" : "mbm_total_bytes",
         "L3" : "llc_occupancy",
     }
@@ -189,9 +220,10 @@ def run_sub_monitor_test():
     time.sleep(3)
 
     for resource in [resource_mb, resource_l3]:
-        val1 = read_monitor_val(cpuno1, resource, ctrl_group,
+        mon_res = "L3" if resource == resource_mb else resource
+        val1 = read_monitor_val(cpuno1, mon_res, ctrl_group,
                                 monitor_list[resource], numa_id1)
-        val2 = read_monitor_val(cpuno2, resource, ctrl_group,
+        val2 = read_monitor_val(cpuno2, mon_res, ctrl_group,
                                 monitor_list[resource], numa_id2)
 
         if val1 < val2:
@@ -202,10 +234,11 @@ def run_sub_monitor_test():
             return -1
 
     for resource in [resource_mb, resource_l3]:
-        val1 = read_monitor_val(cpuno1, resource,
+        mon_res = "L3" if resource == resource_mb else resource
+        val1 = read_monitor_val(cpuno1, mon_res,
                                 "%s/mon_groups/%s" % (ctrl_group, mon_group1),
                                 monitor_list[resource], numa_id1)
-        val2 = read_monitor_val(cpuno2, resource,
+        val2 = read_monitor_val(cpuno2, mon_res,
                                 "%s/mon_groups/%s" % (ctrl_group, mon_group2),
                                 monitor_list[resource], numa_id2)
         if val1 < val2:

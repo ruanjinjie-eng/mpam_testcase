@@ -46,9 +46,21 @@ def check_closid_limit(s):
     # Freeing a group makes the CLOSID re-usable.
     s.check_eq("free one control group",
                try_rmdir("%s/g0" % R), 0)
-    s.check_eq("CLOSID re-used", try_mkdir(R + "/reuse"), 0)
-    s.check("reused group has a valid CLOSID", L.hw_ids("reuse")[0] > 0,
-            str(L.hw_ids("reuse")))
+    # The freed control group's RMID goes to limbo until its occupancy drops;
+    # until then allocating the same CLOSID reports EBUSY. Retry briefly so
+    # the limbo worker can release it.
+    rc_reuse = errno.EBUSY
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        rc_reuse = try_mkdir(R + "/reuse")
+        if rc_reuse == 0:
+            break
+        time.sleep(1)
+    s.check_eq("CLOSID re-used", rc_reuse, 0,
+               "rc=%s last=%s" % (errname(rc_reuse), L.last_cmd()))
+    if rc_reuse == 0:
+        s.check("reused group has a valid CLOSID", L.hw_ids("reuse")[0] > 0,
+                str(L.hw_ids("reuse")))
 
     # Keep the RMID index space in mind for the next section.
     s.info("num_rmids=%d num_closids=%d pmg_max=%d" %
@@ -79,6 +91,22 @@ def check_rmid_limit(s):
     pmg_max = num_rmids // num_closids - 1
     s.check("PMG count is discoverable", pmg_max >= 0,
             "num_rmids=%d num_closids=%d" % (num_rmids, num_closids))
+
+    if pmg_max == 0:
+        # velinux HIP12 quirk shrinks PMG to 0: each CLOSID owns exactly one
+        # RMID and the control group consumes it, so no monitor group can be
+        # allocated at all. Verify the expected ENOSPC path instead of the
+        # multi-monitor-group exhaustion checks below.
+        s.info("pmg_max=0: each CLOSID has a single RMID; verifying ENOSPC "
+               "for monitor groups and that control groups still work")
+        s.check_eq("mkdir parent", try_mkdir(R + "/rmid"), 0)
+        rc = L.mkmon("rmid", "m0")
+        s.check_eq("mon group mkdir -> ENOSPC", rc, errno.ENOSPC, errname(rc))
+        s.check("last_cmd_status says RMID", "RMID" in L.last_cmd(), L.last_cmd())
+        s.check_eq("mkdir second parent", try_mkdir(R + "/rmid2"), 0)
+        s.check_eq("other CLOSID control group created", try_rmdir(R + "/rmid2"), 0)
+        s.check_eq("rmdir parent", try_rmdir(R + "/rmid"), 0)
+        return
 
     # Let the RMIDs from the CLOSID test drain first: with a small PMG count
     # a single dirty RMID already blocks a new monitor group in its CLOSID.
@@ -114,9 +142,11 @@ def check_rmid_limit(s):
     for i in range(created):
         try_rmdir("%s/rmid/mon_groups/m%d" % (R, i))
     rc = L.mkmon("rmid", "after")
-    s.check_eq("temporary per-CLOSID shortage reports EBUSY", rc,
-               errno.EBUSY,
-               "rc=%s last=%s" % (errname(rc), L.last_cmd()))
+    # velinux 6.6 lacks upstream "Report a temporary RMID shortage per
+    # CLOSID" (8514ba74ea21), so it reports ENOSPC rather than EBUSY.
+    s.check("temporary per-CLOSID shortage reports EBUSY/ENOSPC",
+            rc in (errno.EBUSY, errno.ENOSPC),
+            "rc=%s last=%s" % (errname(rc), L.last_cmd()))
 
     # Another CLOSID is unaffected.
     s.check_eq("mkdir second parent", try_mkdir(R + "/rmid2"), 0)

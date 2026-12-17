@@ -80,6 +80,34 @@ def read_schemata_val(ctrl_grp, resource, dom):
 
     return -1
 
+
+def _pmg_max():
+    try:
+        return int(open(resctrl_path + "/info/L3_MON/num_rmids").read()) // \
+               max(1, int(open(resctrl_path + "/info/L3/num_closids").read())) - 1
+    except (OSError, ValueError, ZeroDivisionError):
+        return -1
+
+def mon_dom_for_cpu(cpuno, resource="L3"):
+    """Domain id of the mon_<resource>_* dir that counts traffic for cpuno.
+
+    On this velinux/arm64 MPAM driver the L3 monitor resource is backed by
+    the node-scoped memory-class MSC, so the monitor domain id is the NUMA
+    node id rather than the sysfs L3 cache id.
+    """
+    node_link = "/sys/devices/system/cpu/cpu%d/node%d" % (cpuno, 0)
+    base = "/sys/devices/system/cpu/cpu%d" % cpuno
+    try:
+        for n in os.listdir(base):
+            if n.startswith("node") and n[4:].isdigit():
+                return int(n[4:])
+    except OSError:
+        pass
+    try:
+        return int(open(base + "/cache/index%s/id" % resource[1]).read())
+    except (OSError, ValueError, IndexError):
+        return -1
+
 def find_mon_dom(ctrl_group, resource):
     """Domain id of the first mon_<resource>_* dir under mon_data.
 
@@ -312,6 +340,10 @@ def monitor_val_path(ctrl_group, resource, dom_id, monitor):
 def read_monitor_val(cpuno, resource, ctrl_group, monitor, dom_id=-1):
     if resource[0] == 'L':
         dom_id = find_cpu_to_cacheid(cpuno, resource)
+        # velinux/arm64: mon_L3_* is node-keyed; prefer the node domain.
+        node_dom = mon_dom_for_cpu(cpuno, resource)
+        if node_dom >= 0 and os.path.exists(monitor_val_path(ctrl_group, resource, node_dom, monitor)):
+            dom_id = node_dom
 
     # Prefer the per-cpu domain dir named by the sysfs cache id; mainline
     # names mon_L3_* after the monitor component id, so fall back to the
@@ -320,6 +352,10 @@ def read_monitor_val(cpuno, resource, ctrl_group, monitor, dom_id=-1):
         glob_dom = find_mon_dom(ctrl_group, resource)
         if glob_dom >= 0:
             dom_id = glob_dom
+
+    if not os.path.exists(monitor_val_path(ctrl_group, resource, dom_id, monitor)):
+        print("read %s %s/%d %s: path missing, skip" % (ctrl_group, resource, dom_id, monitor))
+        return -1
 
     val = read_resource_monitor_val(ctrl_group, resource, dom_id, monitor)
     if not val:
